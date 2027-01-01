@@ -6,6 +6,12 @@ from ezdxf.path import make_path
 import pandas as pd
 from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
 
+try:
+    from gafy_format_outputs import normalize_brand_name
+except Exception:  # standalone use without the formats module
+    def normalize_brand_name(name):
+        return str(name or "")
+
 
 class UnifiedFabricationEngine:
     """
@@ -67,10 +73,13 @@ class UnifiedFabricationEngine:
         thickness_mm: int = 20,
         cos_margin_mm: float = 50.0,
         perimeter_band_mm: float = 80.0,
-        background_material: str = "Burdur Beige Polished",
+        background_material: str = "",
         hatch_material_map: dict | None = None,
-        list_no: str = "D20899",
-        project_name: str = "Architectural Contracting Project"
+        list_no: str = "",
+        project_name: str = "",
+        client_name: str = "",
+        job_date: str = "",
+        finish: str = ""
     ):
         self.dxf_path = dxf_path
         self.material_key = material_key if material_key in self.DEFAULT_PROFILES else "marble_granite"
@@ -84,10 +93,15 @@ class UnifiedFabricationEngine:
         self.thickness_mm = int(thickness_mm)
         self.cos_margin_mm = float(cos_margin_mm)
         self.perimeter_band_mm = float(perimeter_band_mm)
-        self.background_material = background_material.strip() if background_material else "Burdur Beige Polished"
+        # No invented job data: empty fields surface as MISSING_FIELD, never guessed.
+        self.background_material = background_material.strip() if background_material else ""
         self.hatch_material_map = hatch_material_map or {}
-        self.list_no = list_no
-        self.project_name = project_name
+        self.list_no = list_no.strip() if isinstance(list_no, str) else ""
+        self.project_name = project_name.strip() if isinstance(project_name, str) else ""
+        self.client_name = client_name.strip() if isinstance(client_name, str) else ""
+        self.job_date = job_date.strip() if isinstance(job_date, str) else ""
+        self.finish = finish.strip() if isinstance(finish, str) else ""
+        self.excluded_joint_separators = []
 
         if custom_kerf is not None:
             self.profile["default_kerf_mm"] = float(custom_kerf)
@@ -138,7 +152,8 @@ class UnifiedFabricationEngine:
         if not self.target_layer:
             return True
         ent_layer = getattr(entity.dxf, "layer", "")
-        return ent_layer.strip().lower() == self.target_layer.lower()
+        return (normalize_brand_name(ent_layer).strip().lower()
+                == normalize_brand_name(self.target_layer).strip().lower())
 
     def _collect_geometry_entities(self):
         """Yield entities matching target_layer from modelspace and virtual INSERT entities."""
@@ -496,9 +511,14 @@ class UnifiedFabricationEngine:
         return sorted(records, key=sort_key)
 
     def _resolve_hatch_material_for_centroid(self, cx: float, cy: float) -> str:
-        """Match piece centroid against hatch bounding boxes if a hatch material map is provided."""
+        """Match piece centroid against hatch bounding boxes if a hatch material map is provided.
+
+        A provided legend map that does not cover the piece is flagged
+        MISSING_FIELD (never guessed); with no legend, the job-level material
+        applies, and if that is empty too the piece is flagged.
+        """
         if not self.hatch_material_map:
-            return self.background_material
+            return self.background_material or "MISSING_FIELD"
 
         for entity in self._collect_geometry_entities():
             if entity.dxftype() == "HATCH":
@@ -518,7 +538,77 @@ class UnifiedFabricationEngine:
                 except Exception:
                     continue
 
-        return self.background_material
+        return "MISSING_FIELD"
+
+    @staticmethod
+    def _piece_signature(piece: dict) -> tuple:
+        """Identity key for identical-piece grouping (Ahmed, 1 Jan 2027).
+
+        Identical pieces share one tag and one cutting-list row with total
+        quantity. Identity = same shape geometry (translation and 90-degree
+        rotation invariant; mirror images are NOT treated as identical until
+        Ahmed confirms), same material, finish and thickness. Cut-on-site
+        allowance varies by position and does not split the tag; the grouped
+        row aggregates the COS remarks (format confirmation pending Ahmed).
+        """
+        pts = UnifiedFabricationEngine._clean_polygon_points(piece.get("Polygon Points", []))
+        if 3 <= len(pts) <= 64:
+            cx = sum(p[0] for p in pts) / len(pts)
+            cy = sum(p[1] for p in pts) / len(pts)
+            rel = [(round(p[0] - cx, 1), round(p[1] - cy, 1)) for p in pts]
+            variants = []
+            for seq in (rel, list(reversed(rel))):
+                for _ in range(4):
+                    variants.append(tuple(sorted(seq)))
+                    seq = [(-y, x) for x, y in seq]
+            geometry_key = min(variants)
+        else:
+            geometry_key = (
+                round(float(piece.get("Net Length (mm)", 0)), 1),
+                round(float(piece.get("Net Width (mm)", 0)), 1),
+                round(float(piece.get("Net Area (m2)", 0)), 4),
+            )
+        return (
+            piece.get("Shape Type"),
+            geometry_key,
+            piece.get("Stone / Material"),
+            piece.get("Finish"),
+            piece.get("Th (mm)"),
+        )
+
+    def grouped_cutlist_rows(self) -> list:
+        """One cutting-list row per tag: quantity and total area rolled up."""
+        rows = {}
+        order = []
+        for piece in self.extracted_pieces:
+            tag = piece["Tag"]
+            if tag not in rows:
+                row = {k: v for k, v in piece.items() if k != "Polygon Points"}
+                row["Qty"] = 0
+                row["Total Area (m2)"] = 0.0
+                rows[tag] = row
+                order.append(tag)
+            rows[tag]["Qty"] += 1
+            rows[tag]["Total Area (m2)"] = round(
+                rows[tag]["Total Area (m2)"] + float(piece.get("Net Area (m2)", 0)), 4
+            )
+            remark = piece.get("Remarks", "-")
+            counts = rows[tag].setdefault("_remark_counts", {})
+            counts[remark] = counts.get(remark, 0) + 1
+            # Cut size on the shared row is the largest variant; per-piece
+            # COS detail stays on the shop drawing / physical piece records.
+            for key in ("Cut Length + Kerf/COS (mm)", "Cut Width + Kerf/COS (mm)"):
+                rows[tag][key] = max(rows[tag][key], piece.get(key, 0))
+        result = []
+        for tag in order:
+            row = rows[tag]
+            counts = row.pop("_remark_counts", {})
+            row["Remarks"] = ", ".join(
+                f"{name} x{count}" if count > 1 or len(counts) > 1 else name
+                for name, count in counts.items()
+            )
+            result.append(row)
+        return result
 
     def process_geometry(self) -> list:
         """
@@ -617,7 +707,7 @@ class UnifiedFabricationEngine:
 
         layer_label = self.target_layer if self.target_layer else "All Layers"
         self.extracted_pieces = []
-        detail_counter = 1
+        self.excluded_joint_separators = []
 
         for idx, rec in enumerate(raw_records, start=1):
             pts = rec["points"]
@@ -638,13 +728,22 @@ class UnifiedFabricationEngine:
             touch_b = min_y <= (all_min_y + self.perimeter_band_mm)
             touch_t = max_y >= (all_max_y - self.perimeter_band_mm)
 
+            # Joints between tiles are separators only (1.5-6mm, Ahmed
+            # 1 Jan 2027): never a piece, tag, detail sheet or list row.
+            if 1.5 <= net_wid <= 6.0 and net_len >= 50.0:
+                self.excluded_joint_separators.append({
+                    "width_mm": net_wid,
+                    "length_mm": net_len,
+                    "centroid": self._polygon_centroid(pts),
+                })
+                continue
+
             if rec.get("vertex_count", 4) > 4 or area_diff > 25.0 or rec.get("has_arcs", False):
                 shape_type = "Special Detail"
-                detail_sheet = str(detail_counter)
+                detail_sheet = "PENDING"  # numbered per unique tag below
                 remarks = "-"
                 cos_add_w = 0.0
                 cos_add_h = 0.0
-                detail_counter += 1
             elif touch_l or touch_r or touch_b or touch_t:
                 shape_type = "Perimeter COS"
                 detail_sheet = "-"
@@ -676,9 +775,10 @@ class UnifiedFabricationEngine:
 
             if net_len > 0 and net_wid > 0 and net_area_m2 > 0:
                 self.extracted_pieces.append({
-                    "Tag": f"{idx:03d}",
+                    "Tag": "",  # assigned by identical-piece grouping below
                     "Material Profile": self.profile["name"],
                     "Stone / Material": assigned_mat,
+                    "Finish": self.finish or "MISSING_FIELD",
                     "Target Layer": layer_label,
                     "Shape Type": shape_type,
                     "Details Sheet": detail_sheet,
@@ -693,6 +793,24 @@ class UnifiedFabricationEngine:
                     "ABB Angle (deg)": abb_angle,
                     "Polygon Points": pts
                 })
+
+        # Identical pieces share one tag (and one detail sheet if special);
+        # quantity/total area roll up in grouped_cutlist_rows().
+        tag_by_signature = {}
+        detail_by_signature = {}
+        next_tag = 1
+        next_detail = 1
+        for piece in self.extracted_pieces:
+            signature = self._piece_signature(piece)
+            if signature not in tag_by_signature:
+                tag_by_signature[signature] = f"{next_tag:03d}"
+                next_tag += 1
+                if piece.get("Details Sheet") == "PENDING":
+                    detail_by_signature[signature] = str(next_detail)
+                    next_detail += 1
+            piece["Tag"] = tag_by_signature[signature]
+            if piece.get("Details Sheet") == "PENDING":
+                piece["Details Sheet"] = detail_by_signature[signature]
 
         return self.extracted_pieces
 
@@ -725,9 +843,15 @@ class UnifiedFabricationEngine:
             wastage_pct = (wastage_area / total_purchased_area * 100.0) if total_purchased_area > 0 else 0.0
 
             self.summary_metrics = {
-                "List No": self.list_no,
+                "Project": self.project_name or "MISSING_FIELD",
+                "Client": self.client_name or "MISSING_FIELD",
+                "Date": self.job_date or "MISSING_FIELD",
+                "List No": self.list_no or "MISSING_FIELD",
                 "Material Profile": self.profile["name"],
-                "Background Material": self.background_material,
+                "Background Material": self.background_material or "MISSING_FIELD",
+                "Finish": self.finish or "MISSING_FIELD",
+                "Unique Tags": len({p["Tag"] for p in self.extracted_pieces}),
+                "Joint Separators Excluded": len(self.excluded_joint_separators),
                 "Target Layer": layer_label,
                 "Total Closed Panels": total_pieces,
                 "Detail Sheet Pieces": detail_pieces,
@@ -752,8 +876,14 @@ class UnifiedFabricationEngine:
             wastage_pct = ((total_purchased_mm - total_linear_mm) / total_purchased_mm * 100.0) if total_purchased_mm > 0 else 0.0
 
             self.summary_metrics = {
-                "List No": self.list_no,
+                "Project": self.project_name or "MISSING_FIELD",
+                "Client": self.client_name or "MISSING_FIELD",
+                "Date": self.job_date or "MISSING_FIELD",
+                "List No": self.list_no or "MISSING_FIELD",
                 "Material Profile": self.profile["name"],
+                "Finish": self.finish or "MISSING_FIELD",
+                "Unique Tags": len({p["Tag"] for p in self.extracted_pieces}),
+                "Joint Separators Excluded": len(self.excluded_joint_separators),
                 "Target Layer": layer_label,
                 "Total Closed Panels": total_pieces,
                 "Detail Sheet Pieces": detail_pieces,
@@ -771,11 +901,7 @@ class UnifiedFabricationEngine:
         if not self.summary_metrics:
             self.calculate_sheets_and_wastage()
 
-        clean_rows = [
-            {k: v for k, v in p.items() if k != "Polygon Points"}
-            for p in self.extracted_pieces
-        ]
-        df_cutlist = pd.DataFrame(clean_rows)
+        df_cutlist = pd.DataFrame(self.grouped_cutlist_rows())
         df_summary = pd.DataFrame(
             list(self.summary_metrics.items()),
             columns=["Parameter", "Value"]
@@ -883,21 +1009,33 @@ class UnifiedFabricationEngine:
         if not self.extracted_pieces:
             self.process_geometry()
 
-        target_pieces = [
-            p for p in self.extracted_pieces
-            if p.get("Details Sheet") != "-"
-        ]
+        seen_tags = set()
+        target_pieces = []
+        for piece in self.extracted_pieces:
+            if piece.get("Details Sheet") != "-" and piece["Tag"] not in seen_tags:
+                seen_tags.add(piece["Tag"])
+                target_pieces.append(piece)
         if not target_pieces and include_all_if_no_custom:
-            target_pieces = list(self.extracted_pieces)
-
-        if not target_pieces:
-            raise ValueError("No closed panels available for Detail Sheets export.")
+            # No special pieces: standard rectangles get no detail sheet
+            # (Ahmed's rule); export an explicit empty sheet instead of
+            # silently detailing standard pieces.
+            target_pieces = []
 
         out_doc = ezdxf.new(dxfversion="R2010")
         if self.doc is not None and "$INSUNITS" in self.doc.header:
             out_doc.header["$INSUNITS"] = self.doc.header["$INSUNITS"]
+        if "DASHED" not in out_doc.linetypes:
+            out_doc.linetypes.add("DASHED", pattern=[0.5, 0.25, -0.25])
 
         out_msp = out_doc.modelspace()
+
+        if not target_pieces:
+            out_msp.add_text(
+                "NO SPECIAL PIECES - NO DETAIL SHEETS REQUIRED",
+                dxfattribs={"height": 40.0, "insert": (0.0, 0.0)},
+            )
+            out_doc.saveas(output_dxf_path)
+            return output_dxf_path
 
         for layer_name, color_idx in [
             ("GAFY_SHEET_FRAME", 7),
@@ -936,7 +1074,11 @@ class UnifiedFabricationEngine:
                     dxfattribs={"layer": "GAFY_SHEET_FRAME"}
                 )
                 out_msp.add_text(
-                    f"DETAIL SHEET {sheet_idx + 1:02d} | {self.list_no} | {self.profile['name']} | {piece.get('Target Layer', 'All Layers')}",
+                    f"DETAIL SHEET {piece.get('Details Sheet', sheet_idx + 1)} | "
+                    f"Project: {self.project_name or 'MISSING_FIELD'} | "
+                    f"Client: {self.client_name or 'MISSING_FIELD'} | "
+                    f"Date: {self.job_date or 'MISSING_FIELD'} | "
+                    f"List: {self.list_no or 'MISSING_FIELD'}",
                     dxfattribs={
                         "layer": "GAFY_DETAIL_DIMS",
                         "height": 30.0,
@@ -981,16 +1123,22 @@ class UnifiedFabricationEngine:
             s_min_x, s_max_x = min(s_xs), max(s_xs)
             s_min_y, s_max_y = min(s_ys), max(s_ys)
 
+            abb_angle = math.radians(float(piece.get("ABB Angle (deg)", 0.0)))
+            cos_a, sin_a = math.cos(abb_angle), math.sin(abb_angle)
+            rot = [(x * cos_a - y * sin_a, x * sin_a + y * cos_a) for x, y in scaled_pts]
+            r_min_x = min(q[0] for q in rot); r_max_x = max(q[0] for q in rot)
+            r_min_y = min(q[1] for q in rot); r_max_y = max(q[1] for q in rot)
             abb_pts = [
-                (s_min_x, s_min_y),
-                (s_max_x, s_min_y),
-                (s_max_x, s_max_y),
-                (s_min_x, s_max_y)
+                (x * cos_a + y * sin_a, -x * sin_a + y * cos_a)
+                for x, y in [
+                    (r_min_x, r_min_y), (r_max_x, r_min_y),
+                    (r_max_x, r_max_y), (r_min_x, r_max_y),
+                ]
             ]
             out_msp.add_lwpolyline(
                 abb_pts,
                 close=True,
-                dxfattribs={"layer": "GAFY_ABB_CUTTING"}
+                dxfattribs={"layer": "GAFY_ABB_CUTTING", "linetype": "DASHED"}
             )
 
             out_msp.add_text(
@@ -1027,7 +1175,9 @@ class UnifiedFabricationEngine:
             )
 
             out_msp.add_text(
-                f"TAG {piece['Tag']} | Sheet {piece['Details Sheet']} | {piece['Stone / Material']}",
+                f"TAG {piece['Tag']} | Sheet {piece['Details Sheet']} | "
+                f"{piece['Stone / Material']} | Finish: {piece.get('Finish', 'MISSING_FIELD')} | "
+                f"Th: {piece.get('Th (mm)', '-')} mm",
                 dxfattribs={
                     "layer": "GAFY_DETAIL_TAGS",
                     "height": 16.0,
