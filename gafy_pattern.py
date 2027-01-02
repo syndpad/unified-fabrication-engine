@@ -605,6 +605,53 @@ def pattern_detail_pieces(result):
     return out
 
 
+def _rebuild_entity(sm, e, layer):
+    """Recreate source geometry as a FRESH entity in the new doc.
+
+    Phase 14 root cause: e.copy() + add_entity() carried source
+    attributes into the new drawing — notably a linetype name
+    ("...$0$HIDDEN") whose LTYPE table entry was never copied.
+    AutoCAD then failed to open the file (prompt, then close),
+    while ezdxf audit reported 0 errors / 18 silent fixes.
+    Rebuilding from geometry only guarantees every referenced
+    layer/linetype/style exists in the output document.
+    """
+    t = e.dxftype()
+    lt = (e.dxf.linetype or "").upper() if e.dxf.hasattr("linetype") \
+        else ""
+    attribs = {"layer": layer}
+    if "HIDDEN" in lt or "DASH" in lt:
+        attribs["linetype"] = "GAFY-HIDDEN"
+    if e.dxf.hasattr("color") and e.dxf.color not in (None, 256):
+        attribs["color"] = e.dxf.color
+    if t == "LINE":
+        sm.add_line(e.dxf.start, e.dxf.end, dxfattribs=attribs)
+    elif t == "ARC":
+        sm.add_arc(e.dxf.center, e.dxf.radius, e.dxf.start_angle,
+                   e.dxf.end_angle, dxfattribs=attribs)
+    elif t == "CIRCLE":
+        sm.add_circle(e.dxf.center, e.dxf.radius, dxfattribs=attribs)
+    elif t == "LWPOLYLINE":
+        pts = [(p[0], p[1], p[2], p[3], p[4])
+               for p in e.get_points("xyseb")]
+        sm.add_lwpolyline(pts, format="xyseb", close=bool(e.closed),
+                          dxfattribs=attribs)
+    elif t == "POLYLINE":
+        pts = [(v.dxf.location.x, v.dxf.location.y, 0, 0,
+                v.dxf.get("bulge", 0.0)) for v in e.vertices]
+        if len(pts) >= 2:
+            sm.add_lwpolyline(pts, format="xyseb",
+                              close=bool(e.is_closed),
+                              dxfattribs=attribs)
+    elif t in ("SPLINE", "ELLIPSE"):
+        from ezdxf.path import make_path
+        pts = [(float(p.x), float(p.y))
+               for p in make_path(e).flattening(distance=0.25)]
+        if len(pts) >= 2:
+            sm.add_lwpolyline(pts, close=(pts[0] == pts[-1]),
+                              dxfattribs=attribs)
+
+
 def export_pattern_shop_dxf(result, path, job=None):
     """Original pattern geometry on GAFY layers + tag per piece."""
     doc = result["doc"]
@@ -615,16 +662,18 @@ def export_pattern_shop_dxf(result, path, job=None):
                         ("GAFY - Tag", 1), ("GAFY - Anno - Text", 7)]:
         if name not in sdoc.layers:
             sdoc.layers.add(name, color=color)
+    if "GAFY-HIDDEN" not in sdoc.linetypes:
+        sdoc.linetypes.add("GAFY-HIDDEN", pattern=[30.0, 15.0, -15.0],
+                           description="Hidden (GAFY)")
     sm = sdoc.modelspace()
     for e in doc.modelspace():
         if e.dxftype() not in ("LINE", "ARC", "CIRCLE", "LWPOLYLINE",
                                "POLYLINE", "SPLINE", "ELLIPSE"):
             continue
-        ne = e.copy()
-        ne.dxf.layer = ("GAFY - Marble"
-                        if e.dxf.layer in result["pattern_layers"]
-                        else "GAFY - Frame")
-        sm.add_entity(ne)
+        _rebuild_entity(
+            sm, e,
+            "GAFY - Marble" if e.dxf.layer in result["pattern_layers"]
+            else "GAFY - Frame")
     for p in result["pieces"]:
         cx, cy = p["centroid"]
         rad = min(46, max(26, min(p["w"], p["h"]) / 2))
@@ -667,6 +716,16 @@ def export_pattern_shop_dxf(result, path, job=None):
                 dxfattribs={"layer": "GAFY - Anno - Text", "height": 44}
                 ).set_placement(
                     (lx, result["panels"][0]["bbox"][1] - 360))
+    # Strict gate (Phase 14): audit FIXES count as failures — an
+    # undefined linetype/style reference is exactly what made
+    # AutoCAD refuse the Phase 13 file while audit said 0 errors.
+    aud = sdoc.audit()
+    if aud.errors or aud.fixes:
+        raise PatternError(
+            "SHOP_DXF_AUDIT: refusing to write shop drawing with "
+            f"{len(aud.errors)} errors / {len(aud.fixes)} fixes: "
+            + "; ".join(f.message for f in
+                        (aud.errors + aud.fixes)[:5]))
     sdoc.saveas(path)
     return len(result["pieces"])
 

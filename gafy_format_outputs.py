@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import math
 import os
+import textwrap
 from dataclasses import dataclass, field, replace
 
 import ezdxf
@@ -486,6 +487,7 @@ def export_detail_sheets_dxf(path: str, job: JobData, pieces: list,
         logo_def = doc.add_image_def(filename=ship_name, size_in_pixel=(px_w, px_h))
 
     sheet_pitch = 230.0  # mm between sheet origins
+    dims_skipped = 0
     for idx, piece in enumerate(pieces):
         ox = idx * sheet_pitch
         border_ref = msp.add_blockref("A4 Detail Sheet (Border)", (ox, 0))
@@ -499,6 +501,16 @@ def export_detail_sheets_dxf(path: str, job: JobData, pieces: list,
             "DATE": job.date.strip(),
             "LOCATION2": job.floor.strip(),
         })
+        # Shrink over-long title-block values to fit their cells
+        # (Phase 14: no text running into neighbouring cells).
+        for attrib in border_ref.attribs:
+            avail = {"SUBJECT": 48, "AREA": 48, "SUBJECT-1": 48,
+                     "SUBJECT-2": 48, "PROJECT-TITLE": 38,
+                     "LOCATION": 38, "LOCATION2": 38,
+                     "DATE": 30}.get(attrib.dxf.tag, 62)
+            text = attrib.dxf.text or ""
+            if text and len(text) * 0.85 * attrib.dxf.height > avail:
+                attrib.dxf.height = avail / (len(text) * 0.85)
         sheet_ref = msp.add_blockref("A4-Detail Sheet", (ox, 0))
         sheet_ref.add_auto_attribs({
             "SHEETNO": piece.sheet_no,
@@ -518,10 +530,14 @@ def export_detail_sheets_dxf(path: str, job: JobData, pieces: list,
         w, h = max(xs) - min(xs), max(ys) - min(ys)
         if w <= 0 or h <= 0:
             raise ValueError(f"Detail piece {piece.sheet_no} is degenerate.")
-        # Fit piece into upper drawing area (approx 170 x 118 mm);
-        # lower area holds the section detail (Phase 7).
-        scale = min(170.0 / w, 118.0 / h)
-        cx, cy = ox + 94, 158
+        # Phase 14 layout (Ahmed real-AutoCAD feedback): reserve
+        # dimension margins INSIDE the inner border (x -4..192,
+        # y -13.5..238) and below the title block (labels/attribs
+        # y >= 222). Plan box x 20..178, y 104..202; overall W dim
+        # below at y=96, overall H dim left at x=12 — nothing may
+        # cross the border or touch the title block.
+        scale = min(158.0 / w, 98.0 / h)
+        cx, cy = ox + 99, 153
         def tx(p):
             return (cx + (p[0] - (min(xs) + max(xs)) / 2) * scale,
                     cy + (p[1] - (min(ys) + max(ys)) / 2) * scale)
@@ -533,23 +549,35 @@ def export_detail_sheets_dxf(path: str, job: JobData, pieces: list,
         msp.add_lwpolyline([tx(p) for p in corners], close=True,
                            dxfattribs={"layer": "GAFY - Dim",
                                        "linetype": "DASHED"})
-        # Overall dimensions (real mm values via override text).
         dimstyle = {"dimtxt": 3.0, "dimasz": 2.0}
+        safe = (ox + 3, 90, ox + 189, 214)  # dims must stay inside
+
+        def _inside(x0, y0, x1, y1):
+            return (safe[0] <= min(x0, x1) and max(x0, x1) <= safe[2]
+                    and safe[1] <= min(y0, y1)
+                    and max(y0, y1) <= safe[3])
+
+        # Overall dimensions (real mm values via override text).
         d = msp.add_linear_dim(
-            base=(cx - w * scale / 2, cy - h * scale / 2 - 14),
+            base=(cx - w * scale / 2, 96),
             p1=(cx - w * scale / 2, cy - h * scale / 2),
             p2=(cx + w * scale / 2, cy - h * scale / 2),
             angle=0, override=dimstyle, dxfattribs={"layer": "GAFY - Dim"})
         d.set_text("W" if "W" in piece.symbolic_dims else f"{w:.0f}")
         d.render()
         d = msp.add_linear_dim(
-            base=(cx - w * scale / 2 - 14, cy - h * scale / 2),
+            base=(ox + 12, cy - h * scale / 2),
             p1=(cx - w * scale / 2, cy - h * scale / 2),
             p2=(cx - w * scale / 2, cy + h * scale / 2),
             angle=90, override=dimstyle, dxfattribs={"layer": "GAFY - Dim"})
         d.set_text("H" if "H" in piece.symbolic_dims else f"{h:.0f}")
         d.render()
-        # Per-edge aligned dimensions.
+        # Per-edge aligned dimensions: offset OUTWARD from the
+        # piece centroid (signed distance; Phase 13 always offset
+        # to one side), longest edges first, max 10, and only when
+        # the whole dimension stays in the safe zone — otherwise
+        # try inward, else skip and count it (never fly outside).
+        edge_candidates = []
         for i in range(len(pts)):
             p1, p2 = pts[i], pts[(i + 1) % len(pts)]
             length = math.hypot(p2[0] - p1[0], p2[1] - p1[1])
@@ -559,27 +587,97 @@ def export_detail_sheets_dxf(path: str, job: JobData, pieces: list,
                 continue
             if length < 20 and not override:
                 continue
+            if not override and (abs(length - w) < 1
+                                 or abs(length - h) < 1):
+                continue  # overall W/H dims already state this
+            bbox_side = (
+                (abs(p1[0] - p2[0]) < 1 and
+                 (abs(p1[0] - min(xs)) < 1
+                  or abs(p1[0] - max(xs)) < 1)) or
+                (abs(p1[1] - p2[1]) < 1 and
+                 (abs(p1[1] - min(ys)) < 1
+                  or abs(p1[1] - max(ys)) < 1)))
             d1, d2 = tx(p1), tx(p2)
-            ang = math.degrees(math.atan2(d2[1] - d1[1], d2[0] - d1[0]))
-            # offset base outward from piece centroid
+            if math.hypot(d2[0] - d1[0], d2[1] - d1[1]) < 14:
+                continue  # text would not fit the drawn edge
+            edge_candidates.append((length, i, d1, d2, override,
+                                    bbox_side))
+        edge_candidates.sort(reverse=True)
+        for (length, i, d1, d2, override,
+                 bbox_side) in edge_candidates[:10]:
+            ex, ey = d2[0] - d1[0], d2[1] - d1[1]
+            elen = math.hypot(ex, ey) or 1.0
+            # Left normal of edge direction = +distance side.
+            nx, ny = -ey / elen, ex / elen
             mx, my = (d1[0] + d2[0]) / 2, (d1[1] + d2[1]) / 2
-            vx, vy = mx - cx, my - cy
-            norm = math.hypot(vx, vy) or 1.0
-            base = (mx + vx / norm * 8, my + vy / norm * 8)
-            d = msp.add_aligned_dim(p1=d1, p2=d2, distance=8,
-                                    override=dimstyle,
-                                    dxfattribs={"layer": "GAFY - Dim"})
-            d.set_text(override if override else f"{length:.0f}")
-            d.render()
-        # Radius dimensions for arcs.
+            outward = 1.0 if (mx - cx) * nx + (my - cy) * ny >= 0 \
+                else -1.0
+            if d2[0] < d1[0] - 0.01 or (abs(d2[0] - d1[0]) <= 0.01
+                                         and d2[1] < d1[1]):
+                d1, d2 = d2, d1
+                nx, ny = -nx, -ny
+            placed = False
+            # Bbox-side edges dimension INSIDE the piece so they
+            # never collide with the overall W/H dimensions.
+            order = (-6.0 * outward, 6.0 * outward) if bbox_side \
+                else (6.0 * outward, -6.0 * outward)
+            for dist in order:
+                ox_, oy_ = nx * dist, ny * dist
+                if _inside(d1[0] + ox_, d1[1] + oy_,
+                           d2[0] + ox_, d2[1] + oy_):
+                    d = msp.add_aligned_dim(
+                        p1=d1, p2=d2, distance=dist,
+                        override=dimstyle,
+                        dxfattribs={"layer": "GAFY - Dim"})
+                    d.set_text(override if override
+                               else f"{length:.0f}")
+                    d.render()
+                    placed = True
+                    break
+            if not placed:
+                dims_skipped += 1
+        # Radius leaders anchored ON the arc (Phase 13 radius dims
+        # pointed from far-away arc centres, text flying outside
+        # the sheet). Dedupe equal radii; leader goes outward from
+        # the boundary point, text clamped inside the safe zone.
+        seen_radii = set()
         for center, radius in piece.arcs:
+            rkey = round(radius)
+            if rkey in seen_radii or len(seen_radii) >= 4:
+                continue
+            seen_radii.add(rkey)
             c_drawn = tx(center)
-            d = msp.add_radius_dim(center=c_drawn,
-                                   radius=radius * scale,
-                                   angle=45, override=dimstyle,
-                                   dxfattribs={"layer": "GAFY - Dim"})
-            d.set_text(f"R{radius:.0f}")
-            d.render()
+            anchor = min(
+                drawn,
+                key=lambda q: abs(math.hypot(q[0] - c_drawn[0],
+                                             q[1] - c_drawn[1])
+                                  - radius * scale))
+            vx, vy = anchor[0] - cx, anchor[1] - cy
+            vn = math.hypot(vx, vy) or 1.0
+            vx, vy = vx / vn, vy / vn
+            elbow = (min(max(anchor[0] + vx * 10, safe[0] + 2),
+                         safe[2] - 16),
+                     min(max(anchor[1] + vy * 10, safe[1] + 4),
+                         safe[3] - 4))
+            msp.add_line(anchor, elbow,
+                         dxfattribs={"layer": "GAFY - Dim"})
+            msp.add_circle(anchor, radius=0.7,
+                           dxfattribs={"layer": "GAFY - Dim"})
+            rtext = f"R{radius:.0f}"
+            t = msp.add_text(rtext, dxfattribs={
+                "layer": "GAFY - Dim", "height": 3.0})
+            if vx >= 0:
+                tx_ = min(elbow[0] + 1.5,
+                          safe[2] - len(rtext) * 2.2)
+                t.set_placement(
+                    (tx_, elbow[1]),
+                    align=ezdxf.enums.TextEntityAlignment.MIDDLE_LEFT)
+            else:
+                tx_ = max(elbow[0] - 1.5,
+                          safe[0] + len(rtext) * 2.2)
+                t.set_placement(
+                    (tx_, elbow[1]),
+                    align=ezdxf.enums.TextEntityAlignment.MIDDLE_RIGHT)
         th_text = "T" if "T" in piece.symbolic_dims else (
             f"{piece.th_mm:g}" if piece.th_mm else MISSING)
         # --- Phase 7: section detail through thickness + thick
@@ -593,7 +691,7 @@ def export_detail_sheets_dxf(path: str, job: JobData, pieces: list,
         section_drawn = False
         if piece.include_section:
             sec_len_mm = h if face in ("top", "bottom") else w
-            sec_len = min(sec_len_mm * scale, 150.0)
+            sec_len = min(sec_len_mm * scale, 140.0)
             th_drawn = max((piece.th_mm or 20) * scale, 9.0)
             th_drawn = min(th_drawn, 16.0)
             sx0, sx1 = cx - sec_len / 2, cx + sec_len / 2
@@ -603,11 +701,12 @@ def export_detail_sheets_dxf(path: str, job: JobData, pieces: list,
                 close=True, dxfattribs={"layer": "GAFY - 0.40"})
             off = 2.5  # thick-line offset, sheet mm (Ahmed evidence)
             thick_pts = {
-                # wrap finished face + edge returns, stop at back
-                "front": [(sx0 - off, sy1), (sx0 - off, sy0 - off),
-                          (sx1 + off, sy0 - off), (sx1 + off, sy1)],
-                "back": [(sx0 - off, sy0), (sx0 - off, sy1 + off),
-                         (sx1 + off, sy1 + off), (sx1 + off, sy0)],
+                # Phase 14 (Ahmed): finish on the front face ONLY;
+                # the side edges (thickness) get NO finish, so the
+                # thick line is one segment beside that face and
+                # never wraps up the sides.
+                "front": [(sx0, sy0 - off), (sx1, sy0 - off)],
+                "back": [(sx0, sy1 + off), (sx1, sy1 + off)],
                 "left": [(sx0 - off, sy0), (sx0 - off, sy1)],
                 "right": [(sx1 + off, sy0), (sx1 + off, sy1)],
                 # section along H: bottom edge = left end, top = right
@@ -624,7 +723,7 @@ def export_detail_sheets_dxf(path: str, job: JobData, pieces: list,
             # Thickness dimension on the section (symbolic T on
             # typical sheets where T varies).
             d = msp.add_linear_dim(
-                base=(sx0 - 12, sy0), p1=(sx0, sy0), p2=(sx0, sy1),
+                base=(sx0 - 9, sy0), p1=(sx0, sy0), p2=(sx0, sy1),
                 angle=90, override=dimstyle,
                 dxfattribs={"layer": "GAFY - Dim"})
             d.set_text(th_text)
@@ -637,10 +736,13 @@ def export_detail_sheets_dxf(path: str, job: JobData, pieces: list,
             label_y = sy0 - off - 7 if face in ("front", "left", "right",
                                                 "top", "bottom") \
                 else sy1 + off + 4
+            sec_label = (f"SEC.-A  {face.upper()} FACE ONLY: "
+                         f"{finish_label} - SIDES NO FINISH")
+            label_x = min(sx0, ox + 189 - len(sec_label) * 2.4)
             msp.add_text(
-                f"SEC.-A  {face.upper()} FACE: {finish_label}",
+                sec_label,
                 dxfattribs={"layer": "GAFY - Anno - Text", "height": 3.0}
-            ).set_placement((sx0, label_y))
+            ).set_placement((max(label_x, ox + 2), label_y))
             section_drawn = True
         notes = [
             f"TAG {piece.tag_no}  {piece.material or MISSING}  "
@@ -655,13 +757,26 @@ def export_detail_sheets_dxf(path: str, job: JobData, pieces: list,
                 notes.append("TAGS " + ", ".join(piece.family_tags))
         if piece.remarks:
             notes.append(piece.remarks)
-        for i, note in enumerate(notes):
-            msp.add_text(note, dxfattribs={"layer": "GAFY - Anno - Text",
-                                           "height": 3.0}
-                         ).set_placement((ox + 2, 30 - i * 5))
+        note_lines = []
+        for note in notes:
+            note_lines += textwrap.wrap(note, width=62) or [""]
+        for i, line in enumerate(note_lines[:7]):
+            msp.add_text(line, dxfattribs={"layer": "GAFY - Anno - Text",
+                                           "height": 2.6}
+                         ).set_placement((ox + 2, 34 - i * 4.2))
 
+    # Strict gate (Phase 14): audit fixes = undefined references
+    # AutoCAD may refuse; never ship them silently.
+    aud = doc.audit()
+    if aud.errors or aud.fixes:
+        raise ValueError(
+            "DETAIL_DXF_AUDIT: refusing to write detail sheets with "
+            f"{len(aud.errors)} errors / {len(aud.fixes)} fixes: "
+            + "; ".join(f.message for f in
+                        (aud.errors + aud.fixes)[:5]))
     doc.saveas(path)
-    return {"sheets": len(pieces),
+    return {"sheets": len(pieces), "dims_skipped_outside_sheet":
+            dims_skipped,
             "typical_sheets": sum(1 for p in pieces if p.typical),
             "section_sheets": sum(1 for p in pieces if p.include_section),
             "logo": bool(logo_def),
