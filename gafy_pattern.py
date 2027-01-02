@@ -688,10 +688,13 @@ def _boxes_overlap(a, b, margin=3.0):
                 or a[3] + margin <= b[1] or b[3] + margin <= a[1])
 
 
-def _place_tag(piece, obstacles):
+def _place_tag(piece, obstacles, height=None):
     """Plain tag number inside the piece, no text overlap.
 
-    Largest readable height first; candidate centres on a grid
+    Phase 16 (Ahmed): when `height` is given it is THE unified
+    tag text height for every piece -- no per-piece shrinking.
+    Otherwise largest readable height first; candidate centres
+    on a grid
     over the piece bbox plus the centroid, nearest-to-centroid
     first; the tag bbox (with margin) must lie inside the piece
     polygon and clear every existing text/insert bbox and every
@@ -712,7 +715,9 @@ def _place_tag(piece, obstacles):
                          y0 + (y1 - y0) * j / (n - 1)))
     cand.sort(key=lambda q: math.hypot(q[0] - cx, q[1] - cy))
     label = piece["label"]
-    for height in (42.0, 36.0, 30.0, 24.0, 18.0, 14.0):
+    heights = ((float(height),) if height else
+               (42.0, 36.0, 30.0, 24.0, 18.0, 14.0))
+    for height in heights:
         tw = len(label) * height * 0.85
         for qx, qy in cand:
             bb = (qx - tw / 2, qy - height / 2,
@@ -794,9 +799,35 @@ def export_pattern_shop_dxf(result, path, job=None):
         doc.layers.add("GAFY - Tag", color=1)
     obstacles = _obstacle_bboxes(doc)
     msp = doc.modelspace()
+    # Phase 16 (Ahmed): ONE unified tag text height for ALL tags.
+    # Largest height (42 down to 10mm) at which every piece takes
+    # its tag inside, clear of all existing text and other tags.
+    # If no unified height fits every piece inside, that is
+    # flagged loudly -- heights are never mixed silently.
+    chosen = None
+    for cand_h in [42.0 - 2.0 * i for i in range(17)]:  # 42..10
+        trial_obstacles = list(obstacles)
+        trial = []
+        try:
+            for p in result["pieces"]:
+                qx, qy, _h, bb = _place_tag(p, trial_obstacles,
+                                            height=cand_h)
+                trial.append((p, qx, qy, bb))
+                trial_obstacles.append(bb)
+        except PatternError:
+            continue
+        chosen = (cand_h, trial)
+        break
+    if chosen is None:
+        raise PatternError(
+            "TAG_PLACEMENT: no single unified tag text height "
+            "(42..10mm) fits every piece inside without text "
+            "overlap; flagged for Ahmed (leader-outside exception "
+            "needed), heights NOT mixed.")
+    height, trial = chosen
+    result["shop_tag_height"] = height
     placements = []
-    for p in result["pieces"]:
-        qx, qy, height, bb = _place_tag(p, obstacles)
+    for p, qx, qy, bb in trial:
         t = msp.add_text(p["label"], dxfattribs={
             "layer": "GAFY - Tag", "height": height})
         t.set_placement(

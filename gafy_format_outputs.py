@@ -424,6 +424,17 @@ def _image_size_px(path):
 # R21/R21A/R22/R22A have no section and no thick line at all.
 # Our generator uses an explicit heavy lineweight on a named layer
 # so the convention survives without Ahmed's plot style.
+# Phase 16 (Ahmed): section profile hatch in the style of his
+# original sample detail sheets (DETAIL_SHEET_FOR_FITNESS-ALL.dxf
+# inspected 2 Jan 2027): section profiles (20mm thickness side)
+# are hatched ANSI31, pattern scale 20, angle -90, on the sample's
+# "others" layer -> GAFY layer naming here. (A minority of sample
+# sections use ANSI36 scale 40; ANSI31/20/-90 is the dominant
+# section style, 23 of 28 hatches.)
+SECTION_HATCH_PATTERN = "ANSI31"
+SECTION_HATCH_SCALE = 20.0
+SECTION_HATCH_ANGLE = -90.0
+SECTION_HATCH_LAYER = "GAFY - Others"
 FINISH_LAYER = "GAFY-FINISH"
 FINISH_LINEWEIGHT = 70          # 0.70 mm, DXF lineweight units (1/100 mm)
 FINISH_FACES = ("front", "back", "left", "right", "top", "bottom", "none")
@@ -495,7 +506,8 @@ def export_detail_sheets_dxf(path: str, job: JobData, pieces: list,
     doc = ezdxf.new("R2013", setup=True)
     doc.units = units.MM
     doc.header["$INSUNITS"] = 4
-    for layer in ("GAFY - 0.40", "GAFY - Dim", "GAFY - Anno - Text"):
+    for layer in ("GAFY - 0.40", "GAFY - Dim", "GAFY - Anno - Text",
+                  SECTION_HATCH_LAYER):
         if layer not in doc.layers:
             doc.layers.add(layer)
     if FINISH_LAYER not in doc.layers:
@@ -520,6 +532,8 @@ def export_detail_sheets_dxf(path: str, job: JobData, pieces: list,
 
     sheet_pitch = 230.0  # mm between sheet origins
     dims_skipped = 0
+    radius_dims = 0
+    radius_dims_skipped = 0
     for idx, piece in enumerate(pieces):
         ox = idx * sheet_pitch
         border_ref = msp.add_blockref("A4 Detail Sheet (Border)", (ox, 0))
@@ -547,7 +561,10 @@ def export_detail_sheets_dxf(path: str, job: JobData, pieces: list,
         sheet_ref.add_auto_attribs({
             "SHEETNO": piece.sheet_no,
             "REVISION": job.revision.strip(),
-            "TAGNO": piece.tag_no or "-",
+            # Phase 16 (Ahmed): sheet number always; tag number
+            # only for a special piece -- a typical detail sheet
+            # carries NO tag number.
+            "TAGNO": "" if piece.typical else (piece.tag_no or "-"),
         })
         if logo_def is not None:
             # Top-right slot, right-aligned at x=ox+192, top at y=276.
@@ -600,38 +617,147 @@ def export_detail_sheets_dxf(path: str, job: JobData, pieces: list,
                                        "linetype": "DASHED"})
         dimstyle = {"dimtxt": 3.0, "dimasz": 2.0}
         safe = (ox + 3, 90, ox + 189, 214)  # dims must stay inside
+        # Phase 16 (Ahmed): no text-on-text overlap in the sheet.
+        # Every dimension text / label registers its rendered bbox;
+        # later dims try other placements or are skipped+counted.
+        text_boxes = []
+        line_segments = []  # dim/ABB lines text must not sit on
+
+        def _rot_box(cx_, cy_, w_, h_, rot_deg):
+            rad_ = math.radians(rot_deg or 0.0)
+            ca_, sa_ = math.cos(rad_), math.sin(rad_)
+            pts_ = [(cx_ + x * ca_ - y * sa_, cy_ + x * sa_ + y * ca_)
+                    for x, y in ((-w_ / 2, -h_ / 2), (w_ / 2, -h_ / 2),
+                                 (w_ / 2, h_ / 2), (-w_ / 2, h_ / 2))]
+            return (min(q[0] for q in pts_), min(q[1] for q in pts_),
+                    max(q[0] for q in pts_), max(q[1] for q in pts_))
+
+        def _dim_text_box(ent):
+            """Rendered MTEXT bbox of a DIMENSION's geometry block."""
+            try:
+                blk = doc.blocks.get(ent.dxf.geometry)
+            except Exception:
+                blk = None
+            if blk is not None:
+                for e_ in blk:
+                    if e_.dxftype() == "MTEXT" and e_.text:
+                        h_ = float(e_.dxf.char_height or 3.0)
+                        return _rot_box(
+                            e_.dxf.insert.x, e_.dxf.insert.y,
+                            max(len(e_.text), 1) * h_ * 0.78, h_,
+                            e_.dxf.get("rotation", 0.0))
+            mid = ent.dxf.text_midpoint
+            return _rot_box(mid.x, mid.y, 12.0, 3.0, 0.0)
+
+        def _seg_hits_box(a, b, bb):
+            def _in(q):
+                return bb[0] <= q[0] <= bb[2] and bb[1] <= q[1] <= bb[3]
+            if _in(a) or _in(b):
+                return True
+            def _cross(o, p_, q):
+                return ((p_[0] - o[0]) * (q[1] - o[1])
+                        - (p_[1] - o[1]) * (q[0] - o[0]))
+            corners = [(bb[0], bb[1]), (bb[2], bb[1]),
+                       (bb[2], bb[3]), (bb[0], bb[3])]
+            for i in range(4):
+                c, d_ = corners[i], corners[(i + 1) % 4]
+                if ((_cross(a, b, c) > 0) != (_cross(a, b, d_) > 0)
+                        and (_cross(c, d_, a) > 0)
+                        != (_cross(c, d_, b) > 0)):
+                    return True
+            return False
+
+        def _box_free(bb, margin=0.6):
+            if not (safe[0] - 2 <= bb[0] and bb[2] <= safe[2] + 2
+                    and 12 <= bb[1] and bb[3] <= safe[3] + 2):
+                return False
+            if not all(bb[2] + margin <= ob[0]
+                       or ob[2] + margin <= bb[0]
+                       or bb[3] + margin <= ob[1]
+                       or ob[3] + margin <= bb[1]
+                       for ob in text_boxes):
+                return False
+            # Phase 16 eyeball fix: dimension text must not sit
+            # ON another dimension/ABB line either.
+            inner = (bb[0] + 0.4, bb[1] + 0.4,
+                     bb[2] - 0.4, bb[3] - 0.4)
+            return not any(_seg_hits_box(a, b, inner)
+                           for a, b in line_segments)
+
+        def _register_dim(ent):
+            text_boxes.append(_dim_text_box(ent))
+            try:
+                blk = doc.blocks.get(ent.dxf.geometry)
+            except Exception:
+                blk = None
+            if blk is not None:
+                for e_ in blk:
+                    if e_.dxftype() == "LINE":
+                        line_segments.append(
+                            ((e_.dxf.start.x, e_.dxf.start.y),
+                             (e_.dxf.end.x, e_.dxf.end.y)))
+
+        def _delete_dim(ent):
+            name = ent.dxf.get("geometry", "")
+            msp.delete_entity(ent)
+            if name:
+                try:
+                    doc.blocks.delete_block(name, safe=False)
+                except Exception:
+                    pass
 
         def _inside(x0, y0, x1, y1):
             return (safe[0] <= min(x0, x1) and max(x0, x1) <= safe[2]
                     and safe[1] <= min(y0, y1)
                     and max(y0, y1) <= safe[3])
 
+        for i in range(4):
+            line_segments.append((drawn_corners[i],
+                                  drawn_corners[(i + 1) % 4]))
         if piece.abb_aligned:
             # Overall W/H dimensions ALIGNED to the ABB axes:
             # dimension lines parallel to the ABB sides (rotated
             # by abb_ang / abb_ang+90), offset outside the ABB,
             # values = ABB width/height = cutting-list W/H.
+            # Real DIMENSION entities; offset tried until both
+            # texts are inside the sheet and clear of each other.
             rad = math.radians(abb_ang)
             uax, uay = math.cos(rad), math.sin(rad)      # width axis
             vax, vay = -math.sin(rad), math.cos(rad)     # height axis
-            off = 8.0
             c0, c1, c2, c3 = drawn_corners
-            w_mid = ((c0[0] + c1[0]) / 2 - vax * off,
-                     (c0[1] + c1[1]) / 2 - vay * off)
-            d = msp.add_linear_dim(
-                base=w_mid, p1=c0, p2=c1, angle=abb_ang,
-                override=dimstyle, dxfattribs={"layer": "GAFY - Dim"})
-            d.set_text("W" if "W" in piece.symbolic_dims
-                       else f"{abb_w:.0f}")
-            d.render()
-            h_mid = ((c0[0] + c3[0]) / 2 - uax * off,
-                     (c0[1] + c3[1]) / 2 - uay * off)
-            d = msp.add_linear_dim(
-                base=h_mid, p1=c0, p2=c3, angle=abb_ang + 90,
-                override=dimstyle, dxfattribs={"layer": "GAFY - Dim"})
-            d.set_text("H" if "H" in piece.symbolic_dims
-                       else f"{abb_h:.0f}")
-            d.render()
+            w_text = "W" if "W" in piece.symbolic_dims else f"{abb_w:.0f}"
+            h_text = "H" if "H" in piece.symbolic_dims else f"{abb_h:.0f}"
+            placed_overall = False
+            for off in (8.0, 12.0, 16.0, 6.0, 20.0):
+                w_mid = ((c0[0] + c1[0]) / 2 - vax * off,
+                         (c0[1] + c1[1]) / 2 - vay * off)
+                dw = msp.add_linear_dim(
+                    base=w_mid, p1=c0, p2=c1, angle=abb_ang,
+                    override=dimstyle, dxfattribs={"layer": "GAFY - Dim"})
+                dw.set_text(w_text)
+                dw.render()
+                h_mid = ((c0[0] + c3[0]) / 2 - uax * off,
+                         (c0[1] + c3[1]) / 2 - uay * off)
+                dh = msp.add_linear_dim(
+                    base=h_mid, p1=c0, p2=c3, angle=abb_ang + 90,
+                    override=dimstyle, dxfattribs={"layer": "GAFY - Dim"})
+                dh.set_text(h_text)
+                dh.render()
+                bw, bh = _dim_text_box(dw.dimension), _dim_text_box(dh.dimension)
+                if _box_free(bw) and _box_free(bh) and (
+                        bw[2] + 0.6 <= bh[0] or bh[2] + 0.6 <= bw[0]
+                        or bw[3] + 0.6 <= bh[1] or bh[3] + 0.6 <= bw[1]):
+                    _register_dim(dw.dimension)
+                    _register_dim(dh.dimension)
+                    placed_overall = True
+                    break
+                _delete_dim(dw.dimension)
+                _delete_dim(dh.dimension)
+            if not placed_overall:
+                raise ValueError(
+                    f"DETAIL_DIM_PLACEMENT: overall ABB dimensions "
+                    f"for sheet {piece.sheet_no} cannot be placed "
+                    f"inside the sheet without text overlap.")
         else:
             # Overall dimensions (real mm values via override text).
             d = msp.add_linear_dim(
@@ -642,6 +768,7 @@ def export_detail_sheets_dxf(path: str, job: JobData, pieces: list,
                 dxfattribs={"layer": "GAFY - Dim"})
             d.set_text("W" if "W" in piece.symbolic_dims else f"{w:.0f}")
             d.render()
+            _register_dim(d.dimension)
             d = msp.add_linear_dim(
                 base=(ox + 12, cy - h * scale / 2),
                 p1=(cx - w * scale / 2, cy - h * scale / 2),
@@ -650,6 +777,7 @@ def export_detail_sheets_dxf(path: str, job: JobData, pieces: list,
                 dxfattribs={"layer": "GAFY - Dim"})
             d.set_text("H" if "H" in piece.symbolic_dims else f"{h:.0f}")
             d.render()
+            _register_dim(d.dimension)
         # Per-edge aligned dimensions: offset OUTWARD from the
         # piece centroid (signed distance; Phase 13 always offset
         # to one side), longest edges first, max 10, and only when
@@ -733,7 +861,8 @@ def export_detail_sheets_dxf(path: str, job: JobData, pieces: list,
             # never collide with the overall W/H dimensions.
             order = (-6.0 * outward, 6.0 * outward) if bbox_side \
                 else (6.0 * outward, -6.0 * outward)
-            for dist in order:
+            for dist in (order[0], order[1],
+                         order[0] * 1.8, order[1] * 1.8):
                 ox_, oy_ = nx * dist, ny * dist
                 if _inside(d1[0] + ox_, d1[1] + oy_,
                            d2[0] + ox_, d2[1] + oy_):
@@ -744,71 +873,96 @@ def export_detail_sheets_dxf(path: str, job: JobData, pieces: list,
                     d.set_text(override if override
                                else f"{length:.0f}")
                     d.render()
-                    placed = True
-                    break
+                    bb = _dim_text_box(d.dimension)
+                    if _box_free(bb):
+                        _register_dim(d.dimension)
+                        placed = True
+                        break
+                    _delete_dim(d.dimension)  # text would overlap
             if not placed:
                 dims_skipped += 1
-        # Radius leaders anchored ON the arc (Phase 13 radius dims
-        # pointed from far-away arc centres, text flying outside
-        # the sheet). Dedupe equal radii; leader goes outward from
-        # the boundary point, text clamped inside the safe zone.
+        # Phase 16 (Ahmed): curve dimensions are REAL standard
+        # radius DIMENSION entities (dimtype 4, EZ_RADIUS style,
+        # centre + point-on-arc defpoints) -- never exploded
+        # lines with plain text. The centre may sit far off-sheet
+        # (large radii); the dimension geometry block carries the
+        # arrow on the arc and the R text outside it. Candidate
+        # angles along the drawn arc are tried until the rendered
+        # text is inside the sheet and clear of all other text.
         seen_radii = set()
-        radius_label_boxes = []
         for center, radius in piece.arcs:
             rkey = round(radius)
             if rkey in seen_radii or len(seen_radii) >= 4:
                 continue
             seen_radii.add(rkey)
             c_drawn = tx(center)
-            anchor = min(
-                drawn,
-                key=lambda q: abs(math.hypot(q[0] - c_drawn[0],
-                                             q[1] - c_drawn[1])
-                                  - radius * scale))
-            vx, vy = anchor[0] - cx, anchor[1] - cy
-            vn = math.hypot(vx, vy) or 1.0
-            vx, vy = vx / vn, vy / vn
-            rtext = f"R{radius:.0f}"
-            tw = len(rtext) * 2.34
-            # Phase 15: radius labels must not overlap each other
-            # (R10 had two labels on top of each other); try
-            # vertical offsets / side flips, first clear wins.
-            chosen = None
-            for dy in (0.0, 7.0, -7.0, 14.0, -14.0, 21.0, -21.0):
-                for side in (1, -1):
-                    ex = min(max(anchor[0] + vx * 10 * side,
-                                 safe[0] + 2), safe[2] - 16)
-                    ey = min(max(anchor[1] + vy * 10 + dy,
-                                 safe[1] + 4), safe[3] - 4)
-                    if vx * side >= 0:
-                        lx = min(ex + 1.5, safe[2] - tw)
-                        bb = (lx, ey - 1.8, lx + tw, ey + 1.8)
-                        align = ezdxf.enums.TextEntityAlignment.MIDDLE_LEFT
-                        place = (lx, ey)
-                    else:
-                        lx = max(ex - 1.5, safe[0] + tw)
-                        bb = (lx - tw, ey - 1.8, lx, ey + 1.8)
-                        align = ezdxf.enums.TextEntityAlignment.MIDDLE_RIGHT
-                        place = (lx, ey)
-                    if any(not (bb[2] + 1 <= ob[0]
-                                or ob[2] + 1 <= bb[0]
-                                or bb[3] + 1 <= ob[1]
-                                or ob[3] + 1 <= bb[1])
-                           for ob in radius_label_boxes):
-                        continue
-                    chosen = ((ex, ey), place, align, bb)
+            r_drawn = radius * scale
+            on_arc = [q for q in drawn
+                      if abs(math.hypot(q[0] - c_drawn[0],
+                                        q[1] - c_drawn[1])
+                             - r_drawn) <= max(1.5, 0.02 * r_drawn)]
+            if not on_arc:
+                on_arc = [min(drawn, key=lambda q: abs(
+                    math.hypot(q[0] - c_drawn[0], q[1] - c_drawn[1])
+                    - r_drawn))]
+            angs = sorted(math.degrees(math.atan2(
+                q[1] - c_drawn[1], q[0] - c_drawn[0])) for q in on_arc)
+            # Evenly spaced candidate angles along the arc, plus
+            # small swings either side of each.
+            # Candidate angles ONLY on the drawn arc itself --
+            # the arrow must touch the curve, never float on the
+            # circle extension beyond the arc span.
+            if len(angs) > 25:
+                idxs = [round(i * (len(angs) - 1) / 24)
+                        for i in range(25)]
+                cand = [angs[i] for i in sorted(set(idxs))]
+            else:
+                cand = list(angs)
+            placed_r = False
+            # Trial 1: standard outside text along the radius.
+            # Trial 2: user-defined text location farther out /
+            # swung sideways -- arrow stays on the arc (checked
+            # against the drawn arc vertices), text moves clear.
+            trials = [(ang, None) for ang in cand]
+            for ang in cand[::max(1, len(cand) // 8)]:
+                rad_a = math.radians(ang)
+                ux_, uy_ = math.cos(rad_a), math.sin(rad_a)
+                anchor = (c_drawn[0] + ux_ * r_drawn,
+                          c_drawn[1] + uy_ * r_drawn)
+                for dist in (14.0, 22.0, 32.0, 44.0):
+                    for tang in (0.0, 12.0, -12.0, 24.0, -24.0):
+                        loc = (anchor[0] + ux_ * dist - uy_ * tang,
+                               anchor[1] + uy_ * dist + ux_ * tang)
+                        # Arrow point for this location direction
+                        vx_, vy_ = (loc[0] - c_drawn[0],
+                                    loc[1] - c_drawn[1])
+                        vn = math.hypot(vx_, vy_) or 1.0
+                        arrow = (c_drawn[0] + vx_ / vn * r_drawn,
+                                 c_drawn[1] + vy_ / vn * r_drawn)
+                        if min(math.hypot(arrow[0] - q[0],
+                                          arrow[1] - q[1])
+                               for q in on_arc) > 6.0:
+                            continue  # arrow would leave the arc
+                        trials.append((ang, loc))
+            for ang, loc in trials:
+                kw = {}
+                if loc is not None:
+                    kw["location"] = loc
+                d = msp.add_radius_dim(
+                    center=c_drawn, radius=r_drawn, angle=ang,
+                    override=dimstyle,
+                    dxfattribs={"layer": "GAFY - Dim"}, **kw)
+                d.set_text(f"R{radius:.0f}")
+                d.render()
+                bb = _dim_text_box(d.dimension)
+                if _box_free(bb):
+                    _register_dim(d.dimension)
+                    radius_dims += 1
+                    placed_r = True
                     break
-                if chosen:
-                    break
-            elbow, place, align, bb = chosen
-            radius_label_boxes.append(bb)
-            msp.add_line(anchor, elbow,
-                         dxfattribs={"layer": "GAFY - Dim"})
-            msp.add_circle(anchor, radius=0.7,
-                           dxfattribs={"layer": "GAFY - Dim"})
-            t = msp.add_text(rtext, dxfattribs={
-                "layer": "GAFY - Dim", "height": 3.0})
-            t.set_placement(place, align=align)
+                _delete_dim(d.dimension)
+            if not placed_r:
+                radius_dims_skipped += 1
         th_text = "T" if "T" in piece.symbolic_dims else (
             f"{piece.th_mm:g}" if piece.th_mm else MISSING)
         # --- Phase 7: section detail through thickness + thick
@@ -829,6 +983,26 @@ def export_detail_sheets_dxf(path: str, job: JobData, pieces: list,
             th_drawn = min(th_drawn, 16.0)
             sx0, sx1 = cx - sec_len / 2, cx + sec_len / 2
             sy0, sy1 = 52.0, 52.0 + th_drawn   # sy0 = front side
+            # Phase 16 (Ahmed): section filled with hatch in his
+            # sample style (ANSI31, scale 20, angle -90).
+            hatch = msp.add_hatch(
+                dxfattribs={"layer": SECTION_HATCH_LAYER})
+            hatch.set_pattern_fill(SECTION_HATCH_PATTERN,
+                                   scale=SECTION_HATCH_SCALE,
+                                   angle=SECTION_HATCH_ANGLE)
+            hatch.paths.add_polyline_path(
+                [(sx0, sy0), (sx1, sy0), (sx1, sy1), (sx0, sy1)],
+                is_closed=True)
+            # Centre the pattern on the section so every sheet
+            # shows the hatch (pattern phase otherwise varies
+            # with sheet offset and small sections can miss it).
+            try:
+                from ezdxf.math import Vec2 as _Vec2
+                for _pl in hatch.pattern.lines:
+                    _pl.base_point = _Vec2((sx0 + sx1) / 2,
+                                           (sy0 + sy1) / 2)
+            except Exception:
+                pass
             msp.add_lwpolyline(
                 [(sx0, sy0), (sx1, sy0), (sx1, sy1), (sx0, sy1)],
                 close=True, dxfattribs={"layer": "GAFY - 0.40"})
@@ -861,43 +1035,22 @@ def export_detail_sheets_dxf(path: str, job: JobData, pieces: list,
                 dxfattribs={"layer": "GAFY - Dim"})
             d.set_text(th_text)
             d.render()
-            finish_label = piece.finish or MISSING
-            if piece.typical and not piece.finish:
-                # Family finishes differ: label stays symbolic/blank
-                # per Phase 6 rule; actual finish per cutting row.
-                finish_label = "FINISH PER CUTTING LIST ROW"
+            _register_dim(d.dimension)
+            # Phase 16 (Ahmed): minimal sheet text -- only the
+            # sheet number and (special pieces) tag number in the
+            # title block, plus this bare section label. No written
+            # piece details; material/finish live in the cutting
+            # list, finish face is the thick line itself.
             label_y = sy0 - off - 7 if face in ("front", "left", "right",
                                                 "top", "bottom") \
                 else sy1 + off + 4
-            sec_label = (f"SEC.-A  {face.upper()} FACE ONLY: "
-                         f"{finish_label} - SIDES NO FINISH")
-            label_x = min(sx0, ox + 189 - len(sec_label) * 2.4)
             msp.add_text(
-                sec_label,
+                "SEC.-A",
                 dxfattribs={"layer": "GAFY - Anno - Text", "height": 3.0}
-            ).set_placement((max(label_x, ox + 2), label_y))
+            ).set_placement((sx0, label_y))
+            text_boxes.append((sx0, label_y, sx0 + 6 * 2.34,
+                               label_y + 3.0))
             section_drawn = True
-        notes = [
-            f"TAG {piece.tag_no}  {piece.material or MISSING}  "
-            f"{piece.finish or MISSING}  TH {th_text}",
-            (f"ABB PER W/H  SCALE 1:{1/scale:.1f}" if piece.typical
-             else f"ABB {abb_w:.0f} x {abb_h:.0f}  SCALE 1:{1/scale:.1f}"),
-        ]
-        if piece.typical:
-            sym = "/".join(piece.symbolic_dims) or "W/H/T"
-            notes.append(f"TYPICAL DETAIL - {sym} PER CUTTING LIST ROW")
-            if piece.family_tags:
-                notes.append("TAGS " + ", ".join(piece.family_tags))
-        if piece.remarks:
-            notes.append(piece.remarks)
-        note_lines = []
-        for note in notes:
-            note_lines += textwrap.wrap(note, width=62) or [""]
-        for i, line in enumerate(note_lines[:7]):
-            msp.add_text(line, dxfattribs={"layer": "GAFY - Anno - Text",
-                                           "height": 2.6}
-                         ).set_placement((ox + 2, 34 - i * 4.2))
-
     # Strict gate (Phase 14): audit fixes = undefined references
     # AutoCAD may refuse; never ship them silently.
     aud = doc.audit()
@@ -909,7 +1062,10 @@ def export_detail_sheets_dxf(path: str, job: JobData, pieces: list,
                         (aud.errors + aud.fixes)[:5]))
     doc.saveas(path)
     return {"sheets": len(pieces), "dims_skipped_outside_sheet":
-            dims_skipped,
+            dims_skipped, "radius_dimensions": radius_dims,
+            "radius_dimensions_skipped": radius_dims_skipped,
+            "section_hatch": f"{SECTION_HATCH_PATTERN} scale "
+            f"{SECTION_HATCH_SCALE:g} angle {SECTION_HATCH_ANGLE:g}",
             "typical_sheets": sum(1 for p in pieces if p.typical),
             "section_sheets": sum(1 for p in pieces if p.include_section),
             "logo": bool(logo_def),
