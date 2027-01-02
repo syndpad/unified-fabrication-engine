@@ -12,6 +12,10 @@ from gafy_path1 import (Path1Error, generate_path1, manual_profile,
 from gafy_flooring import (FlooringConfig, export_flooring_shop_dxf,
                            extract_flooring, flooring_cutting_groups,
                            parse_material_map)
+from gafy_pattern import (PatternConfig, PatternError,
+                          export_pattern_shop_dxf, extract_pattern,
+                          parse_confirmed_uncoded, pattern_audit_dict,
+                          pattern_cutting_groups, pattern_detail_pieces)
 from unified_engine_core import UnifiedFabricationEngine
 from gafy_format_outputs import (CuttingGroup, CuttingRow, DetailPiece, JobData,
                                  export_cutting_list_excel, export_detail_sheets_dxf,
@@ -98,6 +102,12 @@ T = {
         "subscriber": "Subscriber",
         "mode": "Drawing Mode",
         "mode_elev": "Wall Elevation", "mode_floor": "Flooring Plan",
+        "mode_pattern": "Wall Pattern / Waterjet",
+        "pattern_rules": "Wall pattern / waterjet: exact cut on shared lines, zero joint width, NO COS allowances. Panels and pattern layers are discovered from the drawing; material codes come from the legend by containment. A piece with no code inside is flagged with a nearest-code suggestion only — confirm it explicitly below to assign. Thickness is required (MISSING_FIELD blocks).",
+        "pattern_thickness": "Pattern Thickness Th (mm) — required",
+        "pattern_material_map": "Material code map (optional, overrides legend, e.g. 1=Stone One (Polished))",
+        "pattern_confirmed": "Confirmed materials for uncoded pieces (e.g. B10=Beige Onyx)",
+        "pattern_confirmed_ph": "Only after checking the flagged suggestion in the audit",
         "floor_detail_upload": "Upload Detail Sheets DXF (pattern / typical sheets, optional)",
         "floor_material_map": "Material code map (from legend, e.g. A=Stone One; B=Stone Two)",
         "floor_material_map_ph": "Leave empty to read the legend from the drawing; unmapped codes stay MISSING_FIELD",
@@ -175,6 +185,12 @@ T = {
         "subscriber": "المشترك",
         "mode": "وضع الرسم",
         "mode_elev": "واجهة حائط", "mode_floor": "مسقط أرضيات",
+        "mode_pattern": "باترن حائط / ووترجيت",
+        "pattern_rules": "باترن الحائط / الووترجيت: قص Exact على خطوط مشتركة، فواصل صفر، وبدون أي سماحيات COS. البانلات وطبقات الباترن تُكتشف من الرسم؛ أكواد الخامة من الليجند بالاحتواء. القطعة بدون كود داخلها تُعلَّم باقتراح أقرب كود فقط — أكّدها صراحة بالأسفل للإسناد. السمك مطلوب (النقص يوقف بـMISSING_FIELD).",
+        "pattern_thickness": "سمك الباترن Th (مم) — مطلوب",
+        "pattern_material_map": "خريطة أكواد الخامة (اختياري، تتجاوز الليجند، مثال 1=حجر واحد (Polished))",
+        "pattern_confirmed": "خامات مؤكدة للقطع بدون كود (مثال B10=Beige Onyx)",
+        "pattern_confirmed_ph": "فقط بعد مراجعة الاقتراح المعلَّم في التدقيق",
         "floor_detail_upload": "ارفع DXF الديتيل شيتس (باترن / شيتات نموذجية، اختياري)",
         "floor_material_map": "خريطة أكواد الخامة (من الليجند، مثال A=حجر واحد; B=حجر اتنين)",
         "floor_material_map_ph": "اتركها فارغة لقراءة الليجند من الرسم؛ الأكواد غير المعرّفة تبقى MISSING_FIELD",
@@ -271,6 +287,74 @@ def run_flooring_job(shop_path, detail_path, map_text, job,
         "detail_sheets": 0, "typical_sheets": 0, "finish_face": "front",
         "audit": res["audit"],
         "audit_bytes": _json.dumps(res["audit"], ensure_ascii=False,
+                                    indent=1).encode("utf-8"),
+    }
+
+
+def run_pattern_job(shop_path, thickness, map_text, confirmed_text,
+                    job, excel_path, shop_dxf_path, detail_dxf_path):
+    """Wall pattern / waterjet mode (Phase 13): exact cut on
+    shared lines, zero joint, no COS. Thickness required;
+    uncoded pieces flagged with nearest-code suggestion only,
+    assigned only on explicit user confirmation."""
+    import json as _json
+    cfg = PatternConfig(
+        thickness_mm=float(thickness) if thickness else None,
+        material_code_map=parse_material_map(map_text) or None,
+        confirmed_uncoded=parse_confirmed_uncoded(confirmed_text)
+        or None)
+    res = extract_pattern(shop_path, cfg)
+    groups = pattern_cutting_groups(res)
+    export_cutting_list_excel(excel_path, job, groups)
+    export_pattern_shop_dxf(res, shop_dxf_path, job)
+    detail_pieces = pattern_detail_pieces(res)
+    detail_info = {"sheets": 0, "typical_sheets": 0}
+    detail_bytes = b""
+    if detail_pieces:
+        detail_info = export_detail_sheets_dxf(
+            detail_dxf_path, job, detail_pieces)
+        with open(detail_dxf_path, "rb") as f:
+            detail_bytes = f.read()
+    rows = []
+    for g in groups:
+        for r in g.rows:
+            rows.append({
+                "Group": f"{g.letter} {g.name}", "Tag": r.tag,
+                "Pcs": r.pcs, "W (mm)": r.w_mm, "H (mm)": r.h_mm,
+                "Th (mm)": r.th_mm, "Material": r.material,
+                "Finish": r.finish, "Details Sheet": r.details_sheet,
+                "Remarks": r.remarks,
+                "Area (m2)": round(r.pcs * r.w_mm * r.h_mm / 1e6, 4),
+            })
+    if not rows:
+        return None
+    df = pd.DataFrame(rows)
+    summary = pd.DataFrame(
+        [(f"{g.letter} {g.name}",
+          f"{len(g.rows)} rows / {sum(r.pcs for r in g.rows)} pcs")
+         for g in groups]
+        + [("Net piece area (m2)", f"{res['net_area_m2']:.4f}"),
+           ("Detail sheets", str(detail_info.get("sheets", 0)))],
+        columns=["Metric", "Value"])
+    with open(excel_path, "rb") as f:
+        excel_bytes = f.read()
+    with open(shop_dxf_path, "rb") as f:
+        shop_bytes = f.read()
+    audit_dict = pattern_audit_dict(res)
+    return {
+        "mode": "pattern", "material_key": "pattern",
+        "total_pieces": int(df["Pcs"].sum()),
+        "unique_tags": int(len(df)),
+        "total_net_area": float(res["net_area_m2"]),
+        "joints_excluded": 0, "df_cutlist": df, "df_summary": summary,
+        "excel_bytes": excel_bytes, "shop_dxf_bytes": shop_bytes,
+        "detail_dxf_bytes": detail_bytes, "logo_bytes": b"",
+        "logo_ship_name": "",
+        "detail_sheets": detail_info.get("sheets", 0),
+        "typical_sheets": detail_info.get("typical_sheets", 0),
+        "finish_face": "front",
+        "audit": res["audit"],
+        "audit_bytes": _json.dumps(audit_dict, ensure_ascii=False,
                                     indent=1).encode("utf-8"),
     }
 
@@ -526,15 +610,22 @@ with path1_tab:
         st.caption(audit["limits"])
 
 with path2_tab:
-    mode = st.radio(t["mode"], [t["mode_elev"], t["mode_floor"]],
+    mode = st.radio(t["mode"], [t["mode_elev"], t["mode_floor"],
+                                t["mode_pattern"]],
                     horizontal=True, key="drawing_mode")
     flooring_mode = (mode == t["mode_floor"])
+    pattern_mode = (mode == t["mode_pattern"])
     if flooring_mode:
         st.info(t["floor_rules"])
+    if pattern_mode:
+        st.info(t["pattern_rules"])
     left_col, right_col = st.columns([2, 1], gap="large")
     detected_layers = []
     detail_upload = None
     floor_map_text = ""
+    pattern_thickness = 0.0
+    pattern_map_text = ""
+    pattern_confirmed_text = ""
     with left_col:
         uploaded_file = st.file_uploader(t["upload"], type=["dxf"])
         if flooring_mode:
@@ -543,6 +634,16 @@ with path2_tab:
             floor_map_text = st.text_input(
                 t["floor_material_map"], value="",
                 placeholder=t["floor_material_map_ph"], key="floor_map")
+        if pattern_mode:
+            pattern_thickness = st.number_input(
+                t["pattern_thickness"], min_value=0.0, value=0.0,
+                step=1.0, key="pattern_thickness")
+            pattern_map_text = st.text_input(
+                t["pattern_material_map"], value="", key="pattern_map")
+            pattern_confirmed_text = st.text_input(
+                t["pattern_confirmed"], value="",
+                placeholder=t["pattern_confirmed_ph"],
+                key="pattern_confirmed")
         if uploaded_file is not None:
             detected_layers = extract_dxf_layers_from_bytes(uploaded_file.getvalue())
 
@@ -572,7 +673,7 @@ with path2_tab:
             f"{uploaded_file.name}_{uploaded_file.size}_{material_key}_{kerf_val}_"
             f"{cos_margin_val}_{snap_tol_val}_{min_area_val}_{thickness_mm}_"
             f"{bg_material}_{finish}_{finish_face}_{list_no}_{project_name}_{client_name}_"
-            f"{mode}_{detail_upload.name if detail_upload else ''}_{detail_upload.size if detail_upload else 0}_{floor_map_text}_{job_date}_{target_layer_value}_{exclude_outer_frame}_{workshop_name}_{building}_{area}_{subject}_{floor}_{view_letter}_{view_name}_{logo_upload.name if logo_upload else ''}_{logo_upload.size if logo_upload else 0}"
+            f"{mode}_{detail_upload.name if detail_upload else ''}_{detail_upload.size if detail_upload else 0}_{floor_map_text}_{pattern_thickness}_{pattern_map_text}_{pattern_confirmed_text}_{job_date}_{target_layer_value}_{exclude_outer_frame}_{workshop_name}_{building}_{area}_{subject}_{floor}_{view_letter}_{view_name}_{logo_upload.name if logo_upload else ''}_{logo_upload.size if logo_upload else 0}"
         )
         if (
             st.session_state.fabrication_results is not None
@@ -606,7 +707,21 @@ with path2_tab:
                         client=client_name, building=building, area=area,
                         ext_int=ext_int, subject=subject, floor=floor,
                         prepared_by=prepared_by, checked_by=checked_by)
-                    if flooring_mode:
+                    if pattern_mode:
+                        pattern_results = run_pattern_job(
+                            tmp_dxf_path, pattern_thickness,
+                            pattern_map_text, pattern_confirmed_text,
+                            job, tmp_excel_path, tmp_shop_dxf_path,
+                            tmp_detail_dxf_path)
+                        if pattern_results:
+                            pattern_results["signature"] = current_sig
+                            st.session_state.fabrication_results = \
+                                pattern_results
+                        else:
+                            st.session_state.fabrication_results = None
+                            st.warning(t["no_pieces"].format(
+                                layer=t["all_layers"]))
+                    elif flooring_mode:
                         tmp_detail_path = None
                         if detail_upload is not None:
                             with tempfile.NamedTemporaryFile(
@@ -786,7 +901,9 @@ with path2_tab:
                 sheets=results.get("detail_sheets", 0),
                 typical=results.get("typical_sheets", 0),
                 face=t[f"face_{results.get('finish_face', 'front')}"]))
-            d1, d2, d3 = st.columns(3)
+            dcols = st.columns(4 if results.get("mode") == "pattern"
+                               else 3)
+            d1, d2, d3 = dcols[0], dcols[1], dcols[2]
             file_prefix = list_no or "cutlist"
             with d1:
                 st.download_button(
@@ -815,7 +932,15 @@ with path2_tab:
                         file_name=f"{file_prefix}_Detail_Sheets_{results['material_key']}.dxf",
                         mime="application/dxf", use_container_width=True, key="dl_detail_dxf_btn",
                     )
-        if results.get("mode") == "flooring" and results.get("audit"):
+            if results.get("mode") == "pattern":
+                with dcols[3]:
+                    st.download_button(
+                        label=t["dl_audit"], data=results["audit_bytes"],
+                        file_name=f"{file_prefix}_Pattern_Audit.json",
+                        mime="application/json",
+                        use_container_width=True, key="dl_pattern_audit_btn",
+                    )
+        if results.get("mode") in ("flooring", "pattern") and results.get("audit"):
             st.markdown(f"**{t['floor_audit']}**")
             for finding in results["audit"]:
                 st.write(f"- `{finding.get('finding')}`: "
