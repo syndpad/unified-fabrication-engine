@@ -427,14 +427,39 @@ def _image_size_px(path):
 # Phase 16 (Ahmed): section profile hatch in the style of his
 # original sample detail sheets (DETAIL_SHEET_FOR_FITNESS-ALL.dxf
 # inspected 2 Jan 2027): section profiles (20mm thickness side)
-# are hatched ANSI31, pattern scale 20, angle -90, on the sample's
-# "others" layer -> GAFY layer naming here. (A minority of sample
-# sections use ANSI36 scale 40; ANSI31/20/-90 is the dominant
-# section style, 23 of 28 hatches.)
+# are hatched ANSI31, angle -90, on the sample's "others" layer
+# -> GAFY layer naming here. (A minority of sample sections use
+# ANSI36; ANSI31/-90 is the dominant section style, 23 of 28.)
+# Phase 17 (Ahmed screenshot, SECTION B, 2 Jan 2027): the sample
+# file's literal pattern scale 20 renders 63.5 sheet-mm spacing
+# (1-2 lines per section) -- far sparser than Ahmed's section,
+# where dense diagonal lines cross the 20mm stone at roughly
+# 1/6 of the section thickness. So the pattern SCALE is derived
+# from the DRAWN section thickness: perpendicular line spacing
+# = drawn thickness / 6, clamped to 2.5-3.5 sheet-mm, keeping
+# the same visual density on every sheet/scale. ANSI31's base
+# perpendicular spacing at pattern scale 1 is 3.175 sheet-mm
+# (offset vector 2.245,2.245), hence scale = spacing / 3.175.
 SECTION_HATCH_PATTERN = "ANSI31"
-SECTION_HATCH_SCALE = 20.0
 SECTION_HATCH_ANGLE = -90.0
 SECTION_HATCH_LAYER = "GAFY - Others"
+SECTION_HATCH_BASE_SPACING = 3.175   # ANSI31 spacing at scale 1
+SECTION_HATCH_SPACING_DIVISOR = 6.0  # spacing = drawn th / 6
+SECTION_HATCH_SPACING_MIN = 2.5      # sheet-mm
+SECTION_HATCH_SPACING_MAX = 3.5      # sheet-mm
+
+
+def section_hatch_spacing(th_drawn: float) -> float:
+    """Perpendicular hatch line spacing (sheet-mm) for a section
+    drawn `th_drawn` sheet-mm thick: th/6 clamped to 2.5-3.5."""
+    return max(SECTION_HATCH_SPACING_MIN,
+               min(SECTION_HATCH_SPACING_MAX,
+                   float(th_drawn) / SECTION_HATCH_SPACING_DIVISOR))
+
+
+def section_hatch_scale(th_drawn: float) -> float:
+    """ANSI31 pattern scale giving section_hatch_spacing()."""
+    return section_hatch_spacing(th_drawn) / SECTION_HATCH_BASE_SPACING
 FINISH_LAYER = "GAFY-FINISH"
 FINISH_LINEWEIGHT = 70          # 0.70 mm, DXF lineweight units (1/100 mm)
 FINISH_FACES = ("front", "back", "left", "right", "top", "bottom", "none")
@@ -534,6 +559,7 @@ def export_detail_sheets_dxf(path: str, job: JobData, pieces: list,
     dims_skipped = 0
     radius_dims = 0
     radius_dims_skipped = 0
+    hatch_spacings = []
     for idx, piece in enumerate(pieces):
         ox = idx * sheet_pitch
         border_ref = msp.add_blockref("A4 Detail Sheet (Border)", (ox, 0))
@@ -979,16 +1005,27 @@ def export_detail_sheets_dxf(path: str, job: JobData, pieces: list,
                           else abb_w) if piece.abb_aligned else (
                 h if face in ("top", "bottom") else w)
             sec_len = min(sec_len_mm * scale, 140.0)
-            th_drawn = max((piece.th_mm or 20) * scale, 9.0)
-            th_drawn = min(th_drawn, 16.0)
+            # Drawn thickness floor 15 / cap 18 sheet-mm (Phase 17)
+            # so the th/6 hatch spacing lands in the 2.5-3.5mm
+            # band Ahmed's SECTION B shows; the section is a
+            # schematic profile, the dimension text stays exact.
+            th_drawn = max((piece.th_mm or 20) * scale, 15.0)
+            th_drawn = min(th_drawn, 18.0)
             sx0, sx1 = cx - sec_len / 2, cx + sec_len / 2
             sy0, sy1 = 52.0, 52.0 + th_drawn   # sy0 = front side
-            # Phase 16 (Ahmed): section filled with hatch in his
-            # sample style (ANSI31, scale 20, angle -90).
+            # Phase 16/17 (Ahmed): section filled with dense
+            # diagonal hatch (ANSI31, angle -90) at spacing
+            # th_drawn/6 clamped 2.5-3.5 sheet-mm -- NOT the
+            # sample file's literal scale 20 (63.5mm spacing).
+            # No backing layer / engraving is drawn: those belong
+            # to Ahmed's specific SECTION B detail and are only
+            # drawn when backing is specified in the job data
+            # (no backing field exists yet -- future input).
+            hatch_spacings.append(section_hatch_spacing(th_drawn))
             hatch = msp.add_hatch(
                 dxfattribs={"layer": SECTION_HATCH_LAYER})
             hatch.set_pattern_fill(SECTION_HATCH_PATTERN,
-                                   scale=SECTION_HATCH_SCALE,
+                                   scale=section_hatch_scale(th_drawn),
                                    angle=SECTION_HATCH_ANGLE)
             hatch.paths.add_polyline_path(
                 [(sx0, sy0), (sx1, sy0), (sx1, sy1), (sx0, sy1)],
@@ -1064,8 +1101,17 @@ def export_detail_sheets_dxf(path: str, job: JobData, pieces: list,
     return {"sheets": len(pieces), "dims_skipped_outside_sheet":
             dims_skipped, "radius_dimensions": radius_dims,
             "radius_dimensions_skipped": radius_dims_skipped,
-            "section_hatch": f"{SECTION_HATCH_PATTERN} scale "
-            f"{SECTION_HATCH_SCALE:g} angle {SECTION_HATCH_ANGLE:g}",
+            "section_hatch": (
+                f"{SECTION_HATCH_PATTERN} angle "
+                f"{SECTION_HATCH_ANGLE:g} spacing "
+                + (f"{min(hatch_spacings):.2f}-"
+                   f"{max(hatch_spacings):.2f} sheet-mm "
+                   f"(drawn thickness/6, clamped "
+                   f"{SECTION_HATCH_SPACING_MIN:g}-"
+                   f"{SECTION_HATCH_SPACING_MAX:g})"
+                   if hatch_spacings else "none")),
+            "section_hatch_spacing_mm": (
+                [round(s, 3) for s in hatch_spacings]),
             "typical_sheets": sum(1 for p in pieces if p.typical),
             "section_sheets": sum(1 for p in pieces if p.include_section),
             "logo": bool(logo_def),
