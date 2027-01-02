@@ -7,6 +7,8 @@ import pandas as pd
 import streamlit as st
 
 from gafy_auth import get_secret, verify_token
+from gafy_path1 import (Path1Error, generate_path1, manual_profile,
+                        profiles_from_dxf)
 from gafy_flooring import (FlooringConfig, export_flooring_shop_dxf,
                            extract_flooring, flooring_cutting_groups,
                            parse_material_map)
@@ -51,9 +53,9 @@ T = {
         "thickness": "Thickness Th (mm)", "kerf": "Kerf / Cutting Allowance (mm)",
         "cos": "Perimeter COS Margin (mm)", "snap": "Endpoint Snap Tolerance (mm)",
         "min_area": "Minimum Panel Area (mm²)", "exclude_outer": "Exclude Overall Outer Border",
-        "subtitle": "Path 2: ready 2D drawing → tagged shop drawing + detail sheets + Excel cutting list. Path 1: dimensioned 2D → 3D (intake).",
+        "subtitle": "Path 2: ready 2D drawing → tagged shop drawing + detail sheets + Excel cutting list. Path 1: dimensioned 2D → 3D STL + 3D DXF + detail sheets + cutting list.",
         "path2": "📐 Path 2 — Ready 2D → Cutting List",
-        "path1": "🧊 Path 1 — 2D → 3D Model (Intake)",
+        "path1": "🧊 Path 1 — 2D → 3D Model",
         "upload": "Upload DXF Shop Drawing (.dxf)",
         "layer": "Detected DXF Layer (Optional)",
         "layer_custom": "Target Material Layer Name (Overrides dropdown if entered)",
@@ -73,11 +75,26 @@ T = {
         "dl_excel": "📊 Download Excel Cutlist (.xlsx)",
         "dl_shop": "📐 Download Shop Drawing (.dxf)",
         "dl_detail": "🗂️ Download Detail Sheets (.dxf)",
-        "path1_body": "Path 1 (dimensioned 2D drawing / image / DXF / DWG / clear hand sketch + photo → 3D STL + DWG, assembled + per-piece detail sheets, cutting list) is in intake: upload your inputs and dimensions here. 3D generation is not live in this app yet — no file is produced from this tab until it is built and proven.",
-        "path1_upload": "Upload drawing / sketch / photo (dxf, dwg, pdf, png, jpg)",
-        "path1_dims": "Overall dimensions, thickness, material, finish, notes",
-        "path1_submit": "Submit Path 1 intake",
-        "path1_done": "Intake received in this session only. Keep your original files; you will be asked for them when Path 1 opens.",
+        "path1_body": "Path 1 v1: prismatic extrusion of closed 2D profiles → assembled + per-piece STL, 3D DXF (MESH, opens in AutoCAD; Save-As DWG there), assembled + per-piece detail sheets, cutting list. Sculptural/lofted shapes are flagged for the manual route. Image/sketch/photo is reference only — geometry comes from a DXF closed profile or explicit entered dimensions, never from image pixels. Required: thickness, material, finish, qty, workshop, project, client, list no., date (sidebar). Missing fields block generation (MISSING_FIELD).",
+        "path1_source": "Profile source",
+        "path1_src_dxf": "DXF closed profiles",
+        "path1_src_manual": "Manual profile dimensions",
+        "path1_dxf_upload": "Upload DXF with closed profiles (.dxf)",
+        "path1_ref_upload": "Reference image / sketch / photo (optional, reference only)",
+        "path1_kind": "Profile kind",
+        "path1_kind_rect": "Rectangle", "path1_kind_l": "L-shape",
+        "path1_kind_circle": "Circle",
+        "path1_width": "Width W (mm)", "path1_height": "Height H (mm)",
+        "path1_notch_w": "Notch width (mm)", "path1_notch_h": "Notch height (mm)",
+        "path1_diameter": "Diameter (mm)",
+        "path1_qty": "Quantity (pcs)", "path1_qty_mult": "Quantity multiplier per DXF profile",
+        "path1_notes": "Notes / remarks",
+        "path1_run": "🧊 Generate 3D Deliverables",
+        "path1_done": "Path 1 deliverables generated and validated (watertight, bbox, volume).",
+        "path1_dl_bundle": "📦 Download Full Bundle (.zip)",
+        "path1_dl_stl": "🧊 Download Assembled STL",
+        "path1_dl_3ddxf": "📐 Download Assembled 3D DXF",
+        "path1_overall": "Overall W x H (mm)",
         "subscriber": "Subscriber",
         "mode": "Drawing Mode",
         "mode_elev": "Wall Elevation", "mode_floor": "Flooring Plan",
@@ -113,9 +130,9 @@ T = {
         "thickness": "السمك (مم)", "kerf": "بدل القص / الكيرف (مم)",
         "cos": "هامش القص في الموقع حول المحيط (مم)", "snap": "سماحية التقاط النقاط (مم)",
         "min_area": "أصغر مساحة قطعة (مم²)", "exclude_outer": "استبعاد الإطار الخارجي العام",
-        "subtitle": "المسار 2: رسم 2D جاهز ← رسم تنفيذي بالتاجز + ديتيل شيتس + قائمة قص Excel. المسار 1: رسم 2D بالأبعاد ← 3D (استقبال طلبات).",
+        "subtitle": "المسار 2: رسم 2D جاهز ← رسم تنفيذي بالتاجز + ديتيل شيتس + قائمة قص Excel. المسار 1: رسم 2D بالأبعاد ← موديل 3D ‏STL + DXF ثلاثي الأبعاد + ديتيل شيتس + قائمة قص.",
         "path2": "📐 المسار 2 — رسم 2D جاهز ← قائمة قص",
-        "path1": "🧊 المسار 1 — 2D ← موديل 3D (استقبال)",
+        "path1": "🧊 المسار 1 — 2D ← موديل 3D",
         "upload": "ارفع رسم DXF التنفيذي (.dxf)",
         "layer": "طبقة DXF المكتشفة (اختياري)",
         "layer_custom": "اسم طبقة المادة المستهدفة (يتجاوز القائمة عند إدخاله)",
@@ -135,11 +152,26 @@ T = {
         "dl_excel": "📊 تنزيل قائمة القص Excel (.xlsx)",
         "dl_shop": "📐 تنزيل الرسم التنفيذي (.dxf)",
         "dl_detail": "🗂️ تنزيل الديتيل شيتس (.dxf)",
-        "path1_body": "المسار 1 (رسم 2D بالأبعاد / صورة / DXF / DWG / سكتش يدوي واضح + صورة ← موديل 3D بصيغة STL + DWG وديتيل شيت للمجمّع ولكل قطعة وقائمة قص) في مرحلة استقبال الطلبات: ارفع المدخلات والأبعاد هنا. توليد الـ3D غير مفعّل في هذا التطبيق بعد — لا يُنتج أي ملف من هذا التبويب حتى يُبنى ويُثبت.",
-        "path1_upload": "ارفع الرسم / السكتش / الصورة (dxf, dwg, pdf, png, jpg)",
-        "path1_dims": "الأبعاد العامة والسمك والمادة والتشطيب والملاحظات",
-        "path1_submit": "إرسال طلب المسار 1",
-        "path1_done": "تم استقبال الطلب في هذه الجلسة فقط. احتفظ بملفاتك الأصلية؛ ستُطلب منك عند فتح المسار 1.",
+        "path1_body": "المسار 1 إصدار 1: بثق منشوري لبروفايلات 2D مغلقة ← STL للمجمّع ولكل قطعة، DXF ثلاثي الأبعاد (MESH، يفتح في AutoCAD ويُحفظ DWG من هناك)، ديتيل شيت للمجمّع ولكل قطعة، وقائمة قص. الأشكال النحتية/المنحنية تُعلَّم للمسار اليدوي. الصورة/السكتش مرجع فقط — الهندسة من بروفايل DXF مغلق أو أبعاد مُدخلة صراحة، أبدًا من بكسلات الصورة. المطلوب: السمك والمادة والتشطيب والكمية والورشة والمشروع والعميل ورقم القائمة والتاريخ (الشريط الجانبي). أي نقص يوقف التوليد (MISSING_FIELD).",
+        "path1_source": "مصدر البروفايل",
+        "path1_src_dxf": "بروفايلات DXF مغلقة",
+        "path1_src_manual": "أبعاد بروفايل يدوية",
+        "path1_dxf_upload": "ارفع DXF ببروفايلات مغلقة (.dxf)",
+        "path1_ref_upload": "صورة / سكتش مرجعي (اختياري، مرجع فقط)",
+        "path1_kind": "نوع البروفايل",
+        "path1_kind_rect": "مستطيل", "path1_kind_l": "شكل L",
+        "path1_kind_circle": "دائرة",
+        "path1_width": "العرض W (مم)", "path1_height": "الارتفاع H (مم)",
+        "path1_notch_w": "عرض النوتش (مم)", "path1_notch_h": "ارتفاع النوتش (مم)",
+        "path1_diameter": "القطر (مم)",
+        "path1_qty": "الكمية (قطعة)", "path1_qty_mult": "مضاعف الكمية لكل بروفايل DXF",
+        "path1_notes": "ملاحظات",
+        "path1_run": "🧊 توليد مخرجات 3D",
+        "path1_done": "تم توليد مخرجات المسار 1 والتحقق منها (إحكام، أبعاد، حجم).",
+        "path1_dl_bundle": "📦 تنزيل الحزمة الكاملة (.zip)",
+        "path1_dl_stl": "🧊 تنزيل STL المجمّع",
+        "path1_dl_3ddxf": "📐 تنزيل DXF ثلاثي الأبعاد للمجمّع",
+        "path1_overall": "الأبعاد العامة W x H (مم)",
         "subscriber": "المشترك",
         "mode": "وضع الرسم",
         "mode_elev": "واجهة حائط", "mode_floor": "مسقط أرضيات",
@@ -339,15 +371,159 @@ path2_tab, path1_tab = st.tabs([t["path2"], t["path1"]])
 
 with path1_tab:
     st.info(t["path1_body"])
-    st.file_uploader(
-        t["path1_upload"],
-        type=["dxf", "dwg", "pdf", "png", "jpg", "jpeg"],
-        accept_multiple_files=True,
-        key="path1_files",
-    )
-    st.text_area(t["path1_dims"], key="path1_notes")
-    if st.button(t["path1_submit"], key="path1_submit_btn"):
-        st.success(t["path1_done"])
+    if "path1_results" not in st.session_state:
+        st.session_state.path1_results = None
+    p1_source = st.radio(
+        t["path1_source"], [t["path1_src_dxf"], t["path1_src_manual"]],
+        horizontal=True, key="path1_source")
+    p1_dxf = None
+    p1_kind = "rectangle"
+    p1_dims = {}
+    p1_qty = 1
+    if p1_source == t["path1_src_dxf"]:
+        p1_dxf = st.file_uploader(t["path1_dxf_upload"], type=["dxf"],
+                                  key="path1_dxf")
+        p1_qty = st.number_input(t["path1_qty_mult"], min_value=1,
+                                 value=1, step=1, key="path1_qty_mult")
+    else:
+        kind_label = st.selectbox(
+            t["path1_kind"],
+            [t["path1_kind_rect"], t["path1_kind_l"],
+             t["path1_kind_circle"]], key="path1_kind")
+        p1_kind = {t["path1_kind_rect"]: "rectangle",
+                   t["path1_kind_l"]: "l_shape",
+                   t["path1_kind_circle"]: "circle"}[kind_label]
+        c1, c2 = st.columns(2)
+        with c1:
+            if p1_kind == "circle":
+                p1_dims["diameter_mm"] = st.number_input(
+                    t["path1_diameter"], min_value=0.0, value=0.0,
+                    key="path1_diameter")
+            else:
+                p1_dims["width_mm"] = st.number_input(
+                    t["path1_width"], min_value=0.0, value=0.0,
+                    key="path1_width")
+                if p1_kind == "l_shape":
+                    p1_dims["notch_width_mm"] = st.number_input(
+                        t["path1_notch_w"], min_value=0.0, value=0.0,
+                        key="path1_notch_w")
+        with c2:
+            if p1_kind != "circle":
+                p1_dims["height_mm"] = st.number_input(
+                    t["path1_height"], min_value=0.0, value=0.0,
+                    key="path1_height")
+                if p1_kind == "l_shape":
+                    p1_dims["notch_height_mm"] = st.number_input(
+                        t["path1_notch_h"], min_value=0.0, value=0.0,
+                        key="path1_notch_h")
+            p1_qty = st.number_input(t["path1_qty"], min_value=1,
+                                     value=1, step=1, key="path1_qty")
+    p1_refs = st.file_uploader(
+        t["path1_ref_upload"],
+        type=["pdf", "png", "jpg", "jpeg"],
+        accept_multiple_files=True, key="path1_refs")
+    p1_notes = st.text_area(t["path1_notes"], key="path1_notes")
+    if st.button(t["path1_run"], type="primary", key="path1_run_btn"):
+        ok, _, _ = check_subscription()
+        if not ok:
+            st.session_state.path1_results = None
+            st.error(t["locked_body"])
+            st.stop()
+        try:
+            if p1_source == t["path1_src_dxf"]:
+                if p1_dxf is None:
+                    raise Path1Error(
+                        "NEEDS_PROFILE: upload a DXF with closed "
+                        "profiles, or switch to manual dimensions.")
+                with tempfile.NamedTemporaryFile(
+                        delete=False, suffix=".dxf") as tmp:
+                    tmp.write(p1_dxf.getvalue())
+                    tmp_path = tmp.name
+                try:
+                    profiles = profiles_from_dxf(
+                        tmp_path, qty_multiplier=int(p1_qty))
+                finally:
+                    os.remove(tmp_path)
+            else:
+                profiles = [manual_profile(p1_kind, p1_dims,
+                                           qty=int(p1_qty))]
+            job = JobData(
+                workshop_name=workshop_name, date=job_date.isoformat(),
+                list_no=list_no, project=project_name,
+                prj_code=prj_code, client=client_name,
+                building=building, area=area, ext_int=ext_int,
+                subject=subject, floor=floor,
+                prepared_by=prepared_by, checked_by=checked_by)
+            st.session_state.path1_results = generate_path1(
+                profiles, thickness_mm=float(thickness_mm),
+                material=bg_material, finish=finish, job=job,
+                notes=p1_notes,
+                reference_files=[f.name for f in (p1_refs or [])])
+            st.success(t["path1_done"])
+        except Path1Error as exc:
+            st.session_state.path1_results = None
+            st.error(str(exc))
+    p1 = st.session_state.path1_results
+    if p1 is not None:
+        ok, _, _ = check_subscription()
+        if not ok:
+            st.session_state.path1_results = None
+            st.error(t["locked_body"])
+            st.stop()
+        audit = p1["audit"]
+        m1, m2, m3 = st.columns(3)
+        m1.metric(t["panels"], audit["total_pieces"])
+        m2.metric(t["tags"], audit["unique_tags"])
+        m3.metric(t["path1_overall"],
+                  f"{audit['overall_w_mm']:.0f} x "
+                  f"{audit['overall_h_mm']:.0f}")
+        st.dataframe(pd.DataFrame([{
+            "Tag": r.tag, "Pcs": r.pcs, "W (mm)": r.w_mm,
+            "H (mm)": r.h_mm, "Th (mm)": r.th_mm,
+            "Material": r.material, "Finish": r.finish,
+            "Details Sheet": r.details_sheet, "Remarks": r.remarks,
+        } for r in p1["rows"]]), use_container_width=True,
+            hide_index=True)
+        prefix = p1["prefix"]
+        d1, d2, d3, d4, d5 = st.columns(5)
+        with d1:
+            st.download_button(
+                t["path1_dl_bundle"],
+                data=p1["files"][f"{prefix}-path1-bundle.zip"],
+                file_name=f"{prefix}-path1-bundle.zip",
+                mime="application/zip", use_container_width=True,
+                key="p1_dl_bundle")
+        with d2:
+            st.download_button(
+                t["path1_dl_stl"],
+                data=p1["files"][f"{prefix}-assembled.stl"],
+                file_name=f"{prefix}-assembled.stl",
+                mime="model/stl", use_container_width=True,
+                key="p1_dl_stl")
+        with d3:
+            st.download_button(
+                t["path1_dl_3ddxf"],
+                data=p1["files"][f"{prefix}-assembled-3d.dxf"],
+                file_name=f"{prefix}-assembled-3d.dxf",
+                mime="application/dxf", use_container_width=True,
+                key="p1_dl_3ddxf")
+        with d4:
+            st.download_button(
+                t["dl_detail"],
+                data=p1["files"][f"{prefix}-detail-sheets.dxf"],
+                file_name=f"{prefix}-detail-sheets.dxf",
+                mime="application/dxf", use_container_width=True,
+                key="p1_dl_detail")
+        with d5:
+            st.download_button(
+                t["dl_excel"],
+                data=p1["files"][f"{prefix}-cutting-list.xlsx"],
+                file_name=f"{prefix}-cutting-list.xlsx",
+                mime="application/vnd.openxmlformats-officedocument."
+                     "spreadsheetml.sheet",
+                use_container_width=True, key="p1_dl_excel")
+        st.caption(audit["dwg_note"])
+        st.caption(audit["limits"])
 
 with path2_tab:
     mode = st.radio(t["mode"], [t["mode_elev"], t["mode_floor"]],
