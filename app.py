@@ -7,6 +7,9 @@ import pandas as pd
 import streamlit as st
 
 from gafy_auth import get_secret, verify_token
+from gafy_flooring import (FlooringConfig, export_flooring_shop_dxf,
+                           extract_flooring, flooring_cutting_groups,
+                           parse_material_map)
 from unified_engine_core import UnifiedFabricationEngine
 from gafy_format_outputs import (CuttingGroup, CuttingRow, DetailPiece, JobData,
                                  export_cutting_list_excel, export_detail_sheets_dxf,
@@ -76,6 +79,14 @@ T = {
         "path1_submit": "Submit Path 1 intake",
         "path1_done": "Intake received in this session only. Keep your original files; you will be asked for them when Path 1 opens.",
         "subscriber": "Subscriber",
+        "mode": "Drawing Mode",
+        "mode_elev": "Wall Elevation", "mode_floor": "Flooring Plan",
+        "floor_detail_upload": "Upload Detail Sheets DXF (pattern / typical sheets, optional)",
+        "floor_material_map": "Material code map (from legend, e.g. A=Stone One; B=Stone Two)",
+        "floor_material_map_ph": "Leave empty to read the legend from the drawing; unmapped codes stay MISSING_FIELD",
+        "floor_rules": "Flooring rules ON: listed = drawn face +50mm on COS sides, course-height snap, end-tile W COS, corner W/H COS, threshold at door openings +100W/+50H, typical-detail candidates flagged.",
+        "floor_audit": "Audit findings (flagged, not guessed)",
+        "dl_audit": "Download Audit (.json)",
         "workshop": "Workshop Name", "building": "Building", "area": "Area",
         "subject": "Subject", "floor": "Floor", "ext_int": "Ext/Int",
         "prj_code": "Project Code", "prepared": "Prepared by", "checked": "Checked by",
@@ -130,6 +141,14 @@ T = {
         "path1_submit": "إرسال طلب المسار 1",
         "path1_done": "تم استقبال الطلب في هذه الجلسة فقط. احتفظ بملفاتك الأصلية؛ ستُطلب منك عند فتح المسار 1.",
         "subscriber": "المشترك",
+        "mode": "وضع الرسم",
+        "mode_elev": "واجهة حائط", "mode_floor": "مسقط أرضيات",
+        "floor_detail_upload": "ارفع DXF الديتيل شيتس (باترن / شيتات نموذجية، اختياري)",
+        "floor_material_map": "خريطة أكواد الخامة (من الليجند، مثال A=حجر واحد; B=حجر اتنين)",
+        "floor_material_map_ph": "اتركها فارغة لقراءة الليجند من الرسم؛ الأكواد غير المعرّفة تبقى MISSING_FIELD",
+        "floor_rules": "قواعد الأرضيات مفعّلة: المقاس = الوش المرسوم +50مم في جهات COS، تقريب ارتفاع الكورس، بلاطة النهاية W COS، الركن W/H COS، الـThreshold عند فتحات الأبواب +100 عرض/+50 ارتفاع، ومرشحي الديتيل النموذجي مُعلَّمون.",
+        "floor_audit": "ملاحظات التدقيق (مُعلَّمة، غير مخمّنة)",
+        "dl_audit": "تنزيل التدقيق (.json)",
         "workshop": "اسم الورشة", "building": "المبنى", "area": "المنطقة",
         "subject": "الموضوع", "floor": "الدور", "ext_int": "داخلي/خارجي",
         "prj_code": "كود المشروع", "prepared": "إعداد", "checked": "مراجعة",
@@ -172,6 +191,56 @@ def extract_dxf_layers_from_bytes(dxf_bytes: bytes) -> list:
     finally:
         if tmp_path and os.path.exists(tmp_path):
             os.remove(tmp_path)
+
+
+
+def run_flooring_job(shop_path, detail_path, map_text, job,
+                     excel_path, shop_dxf_path):
+    """Flooring-plan mode (Phase 11): Ahmed's fixed flooring rules
+    are ON in FlooringConfig defaults. Material codes come from
+    the user map or the drawing legend, else MISSING_FIELD."""
+    import json as _json
+    cfg = FlooringConfig(
+        material_code_map=parse_material_map(map_text) or None)
+    res = extract_flooring(shop_path, detail_path, cfg)
+    groups = flooring_cutting_groups(res)
+    export_cutting_list_excel(excel_path, job, groups)
+    export_flooring_shop_dxf(res, shop_dxf_path)
+    rows = []
+    for g in res["groups"]:
+        for r in g["rows"]:
+            rows.append({
+                "Group": f"{g['letter']} {g['name']}", "Tag": r["tag"],
+                "Pcs": r["pcs"], "W (mm)": r["w_mm"], "H (mm)": r["h_mm"],
+                "Th (mm)": r["th_mm"], "Material": r["material"],
+                "Finish": r["finish"], "Details Sheet": r["details_sheet"],
+                "Remarks": r.get("remarks") or r.get("remarks_candidate") or "-",
+                "Area (m2)": round(r["pcs"] * r["w_mm"] * r["h_mm"] / 1e6, 4),
+            })
+    if not rows:
+        return None
+    df = pd.DataFrame(rows)
+    summary = pd.DataFrame(
+        [(f"{g['letter']} {g['name']}",
+          f"{len(g['rows'])} rows / {sum(r['pcs'] for r in g['rows'])} pcs")
+         for g in res["groups"]], columns=["Metric", "Value"])
+    with open(excel_path, "rb") as f:
+        excel_bytes = f.read()
+    with open(shop_dxf_path, "rb") as f:
+        shop_bytes = f.read()
+    return {
+        "mode": "flooring", "material_key": "flooring",
+        "total_pieces": int(df["Pcs"].sum()),
+        "unique_tags": int(len(df)),
+        "total_net_area": float(df["Area (m2)"].sum()),
+        "joints_excluded": 0, "df_cutlist": df, "df_summary": summary,
+        "excel_bytes": excel_bytes, "shop_dxf_bytes": shop_bytes,
+        "detail_dxf_bytes": b"", "logo_bytes": b"", "logo_ship_name": "",
+        "detail_sheets": 0, "typical_sheets": 0, "finish_face": "front",
+        "audit": res["audit"],
+        "audit_bytes": _json.dumps(res["audit"], ensure_ascii=False,
+                                    indent=1).encode("utf-8"),
+    }
 
 
 def check_subscription() -> tuple[bool, dict | None, str]:
@@ -281,10 +350,23 @@ with path1_tab:
         st.success(t["path1_done"])
 
 with path2_tab:
+    mode = st.radio(t["mode"], [t["mode_elev"], t["mode_floor"]],
+                    horizontal=True, key="drawing_mode")
+    flooring_mode = (mode == t["mode_floor"])
+    if flooring_mode:
+        st.info(t["floor_rules"])
     left_col, right_col = st.columns([2, 1], gap="large")
     detected_layers = []
+    detail_upload = None
+    floor_map_text = ""
     with left_col:
         uploaded_file = st.file_uploader(t["upload"], type=["dxf"])
+        if flooring_mode:
+            detail_upload = st.file_uploader(
+                t["floor_detail_upload"], type=["dxf"], key="floor_detail")
+            floor_map_text = st.text_input(
+                t["floor_material_map"], value="",
+                placeholder=t["floor_material_map_ph"], key="floor_map")
         if uploaded_file is not None:
             detected_layers = extract_dxf_layers_from_bytes(uploaded_file.getvalue())
 
@@ -314,7 +396,7 @@ with path2_tab:
             f"{uploaded_file.name}_{uploaded_file.size}_{material_key}_{kerf_val}_"
             f"{cos_margin_val}_{snap_tol_val}_{min_area_val}_{thickness_mm}_"
             f"{bg_material}_{finish}_{finish_face}_{list_no}_{project_name}_{client_name}_"
-            f"{job_date}_{target_layer_value}_{exclude_outer_frame}_{workshop_name}_{building}_{area}_{subject}_{floor}_{view_letter}_{view_name}_{logo_upload.name if logo_upload else ''}_{logo_upload.size if logo_upload else 0}"
+            f"{mode}_{detail_upload.name if detail_upload else ''}_{detail_upload.size if detail_upload else 0}_{floor_map_text}_{job_date}_{target_layer_value}_{exclude_outer_frame}_{workshop_name}_{building}_{area}_{subject}_{floor}_{view_letter}_{view_name}_{logo_upload.name if logo_upload else ''}_{logo_upload.size if logo_upload else 0}"
         )
         if (
             st.session_state.fabrication_results is not None
@@ -342,131 +424,156 @@ with path2_tab:
                     tmp_detail_dxf_path = tmp_dxf_path.replace(".dxf", "_Detail_Sheets.dxf")
                     tmp_paths = [tmp_dxf_path, tmp_excel_path, tmp_shop_dxf_path, tmp_detail_dxf_path]
 
-                    engine = UnifiedFabricationEngine(
-                        dxf_path=tmp_dxf_path,
-                        material_key=material_key,
-                        custom_kerf=kerf_val,
-                        target_layer=target_layer_value,
-                        exclude_outer_frame=exclude_outer_frame,
-                        snap_tolerance=snap_tol_val,
-                        min_piece_area_mm2=min_area_val,
-                        thickness_mm=thickness_mm,
-                        cos_margin_mm=cos_margin_val,
-                        background_material=bg_material,
-                        list_no=list_no,
-                        project_name=project_name,
-                        client_name=client_name,
-                        job_date=job_date.isoformat(),
-                        finish=finish,
-                    )
-                    pieces = engine.process_geometry()
-                    summary = engine.calculate_sheets_and_wastage()
-
-                    if pieces:
-                        grouped_rows = engine.grouped_cutlist_rows()
-                        df_summary = pd.DataFrame(list(summary.items()), columns=["Metric", "Value"])
-                        # Phase 2 formats: Ahmed cutting-list Excel + A4
-                        # detail sheets, owner/job data only (sample stripped).
-                        logo_tmp_path = ""
-                        logo_bytes = b""
-                        logo_ship_name = ""
-                        if logo_upload is not None:
-                            logo_bytes = logo_upload.getvalue()
-                            logo_ship_name = "workshop-logo" + os.path.splitext(logo_upload.name)[1].lower()
-                            with tempfile.NamedTemporaryFile(delete=False, suffix=os.path.splitext(logo_upload.name)[1]) as lf:
-                                lf.write(logo_bytes)
-                                logo_tmp_path = lf.name
-                            tmp_paths.append(logo_tmp_path)
-                        job = JobData(
-                            workshop_name=workshop_name, date=job_date.isoformat(),
-                            list_no=list_no, project=project_name, prj_code=prj_code,
-                            client=client_name, building=building, area=area,
-                            ext_int=ext_int, subject=subject, floor=floor,
-                            prepared_by=prepared_by, checked_by=checked_by,
-                            logo_path=logo_tmp_path, logo_filename=logo_ship_name,
-                        )
-                        rows = []
-                        for gr in grouped_rows:
-                            rows.append(CuttingRow(
-                                tag=str(gr.get("Tag", "")), pcs=float(gr.get("Qty", 0)),
-                                w_mm=float(gr.get("Cut Length + Kerf/COS (mm)", 0)),
-                                h_mm=float(gr.get("Cut Width + Kerf/COS (mm)", 0)),
-                                th_mm=float(gr.get("Th (mm)", thickness_mm)),
-                                material=str(gr.get("Stone / Material", "")),
-                                finish=str(gr.get("Finish", "")),
-                                details_sheet=str(gr.get("Details Sheet", "-")),
-                                remarks=str(gr.get("Remarks", "-")),
-                            ))
-                        # Phase 9 wiring: typical-detail planner (Phase 6)
-                        # + section/thick finish line (Phase 7) in the
-                        # Path 2 export. One representative piece per
-                        # special tag; planner groups profile families,
-                        # symbolic W/H/T on typical sheets, actual sizes
-                        # stay in each cutting-list row, refs (R1, R2...)
-                        # written back into the rows before Excel export.
-                        specials_by_tag = {}
-                        for piece in pieces:
-                            if piece.get("Details Sheet") not in (None, "-", "PENDING"):
-                                specials_by_tag.setdefault(str(piece.get("Tag", "")), piece)
-                        detail_pieces_by_tag = {
-                            tag: DetailPiece(
-                                sheet_no="", tag_no=tag,
-                                points=pc.get("Polygon Points", []),
-                                material=str(pc.get("Stone / Material", "")),
-                                finish=str(pc.get("Finish", "")),
-                                th_mm=float(pc.get("Th (mm)", thickness_mm)),
-                                remarks=str(pc.get("Remarks", "")),
-                                finish_face=finish_face)
-                            for tag, pc in specials_by_tag.items()
-                        }
-                        detail_plan = plan_detail_sheets_for_cutting_rows(
-                            rows, detail_pieces_by_tag, finish_face=finish_face)
-                        # Keep the on-screen schedule in sync with the
-                        # planned detail-sheet refs.
-                        ref_by_tag = {r.tag: r.details_sheet for r in rows}
-                        for gr in grouped_rows:
-                            gr["Details Sheet"] = ref_by_tag.get(
-                                str(gr.get("Tag", "")), gr.get("Details Sheet", "-"))
-                        df_cutlist = pd.DataFrame(grouped_rows)
-                        export_cutting_list_excel(
-                            tmp_excel_path, job,
-                            [CuttingGroup(view_letter or "A", view_name or "ELEVATION", rows)])
-                        engine.export_processed_dxf(tmp_shop_dxf_path)
-                        detail_info = {"sheets": 0, "typical_sheets": 0}
-                        if detail_plan is not None:
-                            detail_info = export_detail_sheets_dxf(
-                                tmp_detail_dxf_path, job, detail_plan.sheets,
-                                logo_ship_name=logo_ship_name)
+                    job = JobData(
+                        workshop_name=workshop_name, date=job_date.isoformat(),
+                        list_no=list_no, project=project_name, prj_code=prj_code,
+                        client=client_name, building=building, area=area,
+                        ext_int=ext_int, subject=subject, floor=floor,
+                        prepared_by=prepared_by, checked_by=checked_by)
+                    if flooring_mode:
+                        tmp_detail_path = None
+                        if detail_upload is not None:
+                            with tempfile.NamedTemporaryFile(
+                                    delete=False, suffix=".dxf") as df_:
+                                df_.write(detail_upload.getvalue())
+                                tmp_detail_path = df_.name
+                            tmp_paths.append(tmp_detail_path)
+                        floor_results = run_flooring_job(
+                            tmp_dxf_path, tmp_detail_path, floor_map_text,
+                            job, tmp_excel_path, tmp_shop_dxf_path)
+                        if floor_results:
+                            floor_results["signature"] = current_sig
+                            st.session_state.fabrication_results = floor_results
                         else:
-                            engine.export_detail_sheets_dxf(tmp_detail_dxf_path)
-                        with open(tmp_excel_path, "rb") as f:
-                            excel_bytes = f.read()
-                        with open(tmp_shop_dxf_path, "rb") as f:
-                            shop_dxf_bytes = f.read()
-                        with open(tmp_detail_dxf_path, "rb") as f:
-                            detail_dxf_bytes = f.read()
-
-                        st.session_state.fabrication_results = {
-                            "signature": current_sig,
-                            "material_key": material_key,
-                            "total_pieces": len(pieces),
-                            "unique_tags": int(df_cutlist["Tag"].nunique()),
-                            "total_net_area": float(df_cutlist["Total Area (m2)"].sum()),
-                            "joints_excluded": len(engine.excluded_joint_separators),
-                            "df_cutlist": df_cutlist,
-                            "df_summary": df_summary,
-                            "excel_bytes": excel_bytes,
-                            "shop_dxf_bytes": shop_dxf_bytes,
-                            "detail_dxf_bytes": detail_dxf_bytes,
-                            "logo_bytes": logo_bytes,
-                            "logo_ship_name": logo_ship_name,
-                            "detail_sheets": detail_info.get("sheets", 0),
-                            "typical_sheets": detail_info.get("typical_sheets", 0),
-                            "finish_face": finish_face,
-                        }
+                            st.session_state.fabrication_results = None
+                            st.warning(t["no_pieces"].format(
+                                layer=t["all_layers"]))
                     else:
-                        st.session_state.fabrication_results = None
-                        st.warning(t["no_pieces"].format(layer=target_layer_value or t["all_layers"]))
+                        engine = UnifiedFabricationEngine(
+                            dxf_path=tmp_dxf_path,
+                            material_key=material_key,
+                            custom_kerf=kerf_val,
+                            target_layer=target_layer_value,
+                            exclude_outer_frame=exclude_outer_frame,
+                            snap_tolerance=snap_tol_val,
+                            min_piece_area_mm2=min_area_val,
+                            thickness_mm=thickness_mm,
+                            cos_margin_mm=cos_margin_val,
+                            background_material=bg_material,
+                            list_no=list_no,
+                            project_name=project_name,
+                            client_name=client_name,
+                            job_date=job_date.isoformat(),
+                            finish=finish,
+                        )
+                        pieces = engine.process_geometry()
+                        summary = engine.calculate_sheets_and_wastage()
+
+                        if pieces:
+                            grouped_rows = engine.grouped_cutlist_rows()
+                            df_summary = pd.DataFrame(list(summary.items()), columns=["Metric", "Value"])
+                            # Phase 2 formats: Ahmed cutting-list Excel + A4
+                            # detail sheets, owner/job data only (sample stripped).
+                            logo_tmp_path = ""
+                            logo_bytes = b""
+                            logo_ship_name = ""
+                            if logo_upload is not None:
+                                logo_bytes = logo_upload.getvalue()
+                                logo_ship_name = "workshop-logo" + os.path.splitext(logo_upload.name)[1].lower()
+                                with tempfile.NamedTemporaryFile(delete=False, suffix=os.path.splitext(logo_upload.name)[1]) as lf:
+                                    lf.write(logo_bytes)
+                                    logo_tmp_path = lf.name
+                                tmp_paths.append(logo_tmp_path)
+                            job = JobData(
+                                workshop_name=workshop_name, date=job_date.isoformat(),
+                                list_no=list_no, project=project_name, prj_code=prj_code,
+                                client=client_name, building=building, area=area,
+                                ext_int=ext_int, subject=subject, floor=floor,
+                                prepared_by=prepared_by, checked_by=checked_by,
+                                logo_path=logo_tmp_path, logo_filename=logo_ship_name,
+                            )
+                            rows = []
+                            for gr in grouped_rows:
+                                rows.append(CuttingRow(
+                                    tag=str(gr.get("Tag", "")), pcs=float(gr.get("Qty", 0)),
+                                    w_mm=float(gr.get("Cut Length + Kerf/COS (mm)", 0)),
+                                    h_mm=float(gr.get("Cut Width + Kerf/COS (mm)", 0)),
+                                    th_mm=float(gr.get("Th (mm)", thickness_mm)),
+                                    material=str(gr.get("Stone / Material", "")),
+                                    finish=str(gr.get("Finish", "")),
+                                    details_sheet=str(gr.get("Details Sheet", "-")),
+                                    remarks=str(gr.get("Remarks", "-")),
+                                ))
+                            # Phase 9 wiring: typical-detail planner (Phase 6)
+                            # + section/thick finish line (Phase 7) in the
+                            # Path 2 export. One representative piece per
+                            # special tag; planner groups profile families,
+                            # symbolic W/H/T on typical sheets, actual sizes
+                            # stay in each cutting-list row, refs (R1, R2...)
+                            # written back into the rows before Excel export.
+                            specials_by_tag = {}
+                            for piece in pieces:
+                                if piece.get("Details Sheet") not in (None, "-", "PENDING"):
+                                    specials_by_tag.setdefault(str(piece.get("Tag", "")), piece)
+                            detail_pieces_by_tag = {
+                                tag: DetailPiece(
+                                    sheet_no="", tag_no=tag,
+                                    points=pc.get("Polygon Points", []),
+                                    material=str(pc.get("Stone / Material", "")),
+                                    finish=str(pc.get("Finish", "")),
+                                    th_mm=float(pc.get("Th (mm)", thickness_mm)),
+                                    remarks=str(pc.get("Remarks", "")),
+                                    finish_face=finish_face)
+                                for tag, pc in specials_by_tag.items()
+                            }
+                            detail_plan = plan_detail_sheets_for_cutting_rows(
+                                rows, detail_pieces_by_tag, finish_face=finish_face)
+                            # Keep the on-screen schedule in sync with the
+                            # planned detail-sheet refs.
+                            ref_by_tag = {r.tag: r.details_sheet for r in rows}
+                            for gr in grouped_rows:
+                                gr["Details Sheet"] = ref_by_tag.get(
+                                    str(gr.get("Tag", "")), gr.get("Details Sheet", "-"))
+                            df_cutlist = pd.DataFrame(grouped_rows)
+                            export_cutting_list_excel(
+                                tmp_excel_path, job,
+                                [CuttingGroup(view_letter or "A", view_name or "ELEVATION", rows)])
+                            engine.export_processed_dxf(tmp_shop_dxf_path)
+                            detail_info = {"sheets": 0, "typical_sheets": 0}
+                            if detail_plan is not None:
+                                detail_info = export_detail_sheets_dxf(
+                                    tmp_detail_dxf_path, job, detail_plan.sheets,
+                                    logo_ship_name=logo_ship_name)
+                            else:
+                                engine.export_detail_sheets_dxf(tmp_detail_dxf_path)
+                            with open(tmp_excel_path, "rb") as f:
+                                excel_bytes = f.read()
+                            with open(tmp_shop_dxf_path, "rb") as f:
+                                shop_dxf_bytes = f.read()
+                            with open(tmp_detail_dxf_path, "rb") as f:
+                                detail_dxf_bytes = f.read()
+
+                            st.session_state.fabrication_results = {
+                                "signature": current_sig,
+                                "material_key": material_key,
+                                "total_pieces": len(pieces),
+                                "unique_tags": int(df_cutlist["Tag"].nunique()),
+                                "total_net_area": float(df_cutlist["Total Area (m2)"].sum()),
+                                "joints_excluded": len(engine.excluded_joint_separators),
+                                "df_cutlist": df_cutlist,
+                                "df_summary": df_summary,
+                                "excel_bytes": excel_bytes,
+                                "shop_dxf_bytes": shop_dxf_bytes,
+                                "detail_dxf_bytes": detail_dxf_bytes,
+                                "logo_bytes": logo_bytes,
+                                "logo_ship_name": logo_ship_name,
+                                "detail_sheets": detail_info.get("sheets", 0),
+                                "typical_sheets": detail_info.get("typical_sheets", 0),
+                                "finish_face": finish_face,
+                            }
+                        else:
+                            st.session_state.fabrication_results = None
+                            st.warning(t["no_pieces"].format(layer=target_layer_value or t["all_layers"]))
                 except Exception as e:
                     st.session_state.fabrication_results = None
                     st.error(f"Error processing DXF file: {e}")
@@ -519,8 +626,21 @@ with path2_tab:
                     mime="application/dxf", use_container_width=True, key="dl_shop_dxf_btn",
                 )
             with d3:
-                st.download_button(
-                    label=t["dl_detail"], data=results["detail_dxf_bytes"],
-                    file_name=f"{file_prefix}_Detail_Sheets_{results['material_key']}.dxf",
-                    mime="application/dxf", use_container_width=True, key="dl_detail_dxf_btn",
-                )
+                if results.get("mode") == "flooring":
+                    st.download_button(
+                        label=t["dl_audit"], data=results["audit_bytes"],
+                        file_name=f"{file_prefix}_Flooring_Audit.json",
+                        mime="application/json", use_container_width=True,
+                        key="dl_audit_btn",
+                    )
+                else:
+                    st.download_button(
+                        label=t["dl_detail"], data=results["detail_dxf_bytes"],
+                        file_name=f"{file_prefix}_Detail_Sheets_{results['material_key']}.dxf",
+                        mime="application/dxf", use_container_width=True, key="dl_detail_dxf_btn",
+                    )
+        if results.get("mode") == "flooring" and results.get("audit"):
+            st.markdown(f"**{t['floor_audit']}**")
+            for finding in results["audit"]:
+                st.write(f"- `{finding.get('finding')}`: "
+                         f"{finding.get('detail', '')}")
