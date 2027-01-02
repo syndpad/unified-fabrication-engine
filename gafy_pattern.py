@@ -523,7 +523,8 @@ def extract_pattern(dxf_path, cfg=None):
          "pattern cut exact on shared lines; zero joint width; "
          "no COS allowances applied in this mode")
     return {
-        "doc": doc, "panels": panels, "pieces": pieces,
+        "doc": doc, "source_path": str(dxf_path),
+        "panels": panels, "pieces": pieces,
         "legend": legend, "materials": materials,
         "panel_faces": panel_faces, "audit": audit,
         "thickness_mm": float(cfg.thickness_mm),
@@ -531,6 +532,19 @@ def extract_pattern(dxf_path, cfg=None):
         "net_area_m2": round(sum(p["area"] for p in pieces) / 1e6, 4),
         "pattern_layers": pattern_layers,
     }
+
+
+def piece_abb(piece):
+    """Canonical ABB (corners, w, h, angle) of the full piece path.
+
+    Phase 15 (Ahmed): cutting-list W/H and detail-sheet overall
+    dimensions are the ABB width/height, aligned to the ABB axes
+    — not the axis-aligned bbox, which disagrees whenever the
+    ABB rectangle is rotated.
+    """
+    if "abb" not in piece:
+        piece["abb"] = _min_area_rect(piece["path"])
+    return piece["abb"]
 
 
 def pattern_cutting_groups(result):
@@ -542,9 +556,10 @@ def pattern_cutting_groups(result):
             if p["panel_idx"] != pi:
                 continue
             if p["tag"] not in rows:
+                _c, abb_w, abb_h, _a = piece_abb(p)
                 rows[p["tag"]] = CuttingRow(
-                    tag=p["tag"], pcs=0, w_mm=round(p["w"]),
-                    h_mm=round(p["h"]), th_mm=th,
+                    tag=p["tag"], pcs=0, w_mm=round(abb_w),
+                    h_mm=round(abb_h), th_mm=th,
                     material=p["material"], finish=p["finish"],
                     details_sheet=p["detail_ref"], remarks="-")
                 order.append(p["tag"])
@@ -594,6 +609,7 @@ def pattern_detail_pieces(result):
         arc_dims = [((a["center"][0] - p["bbox"][0],
                       a["center"][1] - p["bbox"][1]), a["radius"])
                     for a in p["arcs"]]
+        _c, abb_w, abb_h, abb_ang = piece_abb(p)
         out.append(DetailPiece(
             sheet_no=p["detail_ref"], tag_no=p["label"],
             points=local, material=p["material"],
@@ -601,132 +617,204 @@ def pattern_detail_pieces(result):
             remarks=(f"PANEL {p['panel']}  CODE {p['code'] or '-'}  "
                      f"NET AREA {p['area'] / 1e6:.3f} M2  "
                      "EXACT CUT ZERO JOINT"),
-            arcs=arc_dims, edge_dim_texts=tuple(edge_texts)))
+            arcs=arc_dims, edge_dim_texts=tuple(edge_texts),
+            abb_aligned=True, abb_w_mm=abb_w, abb_h_mm=abb_h,
+            abb_angle_deg=abb_ang))
     return out
 
 
-def _rebuild_entity(sm, e, layer):
-    """Recreate source geometry as a FRESH entity in the new doc.
+def _text_bbox(text, insert, height, rotation=0.0, halign=0,
+               valign=0, width_factor=1.0):
+    """Conservative axis-aligned bbox of a TEXT/ATTRIB entity."""
+    h = float(height or 0) or 1.0
+    w = max(len(str(text or "")), 1) * h * 0.78 * (width_factor or 1.0)
+    x0 = {0: 0.0, 1: -w / 2, 2: -w}.get(halign, -w / 2)
+    y0 = {0: -0.25 * h, 1: 0.0, 2: -h / 2, 3: -h}.get(valign,
+                                                       -h / 2)
+    rad = math.radians(rotation or 0.0)
+    ca, sa = math.cos(rad), math.sin(rad)
+    pts = [(insert[0] + x * ca - y * sa,
+            insert[1] + x * sa + y * ca)
+           for x, y in ((x0, y0), (x0 + w, y0), (x0 + w, y0 + h),
+                        (x0, y0 + h))]
+    return (min(p[0] for p in pts), min(p[1] for p in pts),
+            max(p[0] for p in pts), max(p[1] for p in pts))
 
-    Phase 14 root cause: e.copy() + add_entity() carried source
-    attributes into the new drawing — notably a linetype name
-    ("...$0$HIDDEN") whose LTYPE table entry was never copied.
-    AutoCAD then failed to open the file (prompt, then close),
-    while ezdxf audit reported 0 errors / 18 silent fixes.
-    Rebuilding from geometry only guarantees every referenced
-    layer/linetype/style exists in the output document.
+
+def _obstacle_bboxes(doc):
+    """Bboxes a new tag must not overlap: all existing text
+    (TEXT/MTEXT/ATTRIB), dimension text, and block inserts
+    (e.g. material-code circles) in model space."""
+    boxes = []
+    for e in doc.modelspace():
+        t = e.dxftype()
+        try:
+            if t in ("TEXT", "ATTRIB"):
+                boxes.append(_text_bbox(
+                    e.dxf.text, (e.dxf.insert.x, e.dxf.insert.y),
+                    e.dxf.height, e.dxf.get("rotation", 0.0),
+                    e.dxf.get("halign", 0), e.dxf.get("valign", 0),
+                    e.dxf.get("width", 1.0)))
+            elif t == "MTEXT":
+                boxes.append(_text_bbox(
+                    e.text, (e.dxf.insert.x, e.dxf.insert.y),
+                    e.dxf.char_height, e.dxf.get("rotation", 0.0),
+                    0, 3))
+            elif t == "INSERT":
+                for a in e.attribs:
+                    boxes.append(_text_bbox(
+                        a.dxf.text, (a.dxf.insert.x, a.dxf.insert.y),
+                        a.dxf.height, a.dxf.get("rotation", 0.0),
+                        a.dxf.get("halign", 0), a.dxf.get("valign", 0),
+                        a.dxf.get("width", 1.0)))
+                from ezdxf import bbox as _bbox
+                ext = _bbox.extents([e])
+                if ext.has_data:
+                    boxes.append((ext.extmin.x, ext.extmin.y,
+                                  ext.extmax.x, ext.extmax.y))
+            elif t == "DIMENSION":
+                mid = e.dxf.get("text_midpoint", None)
+                if mid is not None:
+                    txt = e.dxf.get("text", "") or "0000"
+                    boxes.append(_text_bbox(
+                        txt, (mid.x, mid.y), 30.0, 0.0, 1, 2))
+        except Exception:
+            continue
+    return boxes
+
+
+def _boxes_overlap(a, b, margin=3.0):
+    return not (a[2] + margin <= b[0] or b[2] + margin <= a[0]
+                or a[3] + margin <= b[1] or b[3] + margin <= a[1])
+
+
+def _place_tag(piece, obstacles):
+    """Plain tag number inside the piece, no text overlap.
+
+    Largest readable height first; candidate centres on a grid
+    over the piece bbox plus the centroid, nearest-to-centroid
+    first; the tag bbox (with margin) must lie inside the piece
+    polygon and clear every existing text/insert bbox and every
+    already-placed tag. Raises (flagged, never guessed/overlapped)
+    if no placement exists.
     """
-    t = e.dxftype()
-    lt = (e.dxf.linetype or "").upper() if e.dxf.hasattr("linetype") \
-        else ""
-    attribs = {"layer": layer}
-    if "HIDDEN" in lt or "DASH" in lt:
-        attribs["linetype"] = "GAFY-HIDDEN"
-    if e.dxf.hasattr("color") and e.dxf.color not in (None, 256):
-        attribs["color"] = e.dxf.color
-    if t == "LINE":
-        sm.add_line(e.dxf.start, e.dxf.end, dxfattribs=attribs)
-    elif t == "ARC":
-        sm.add_arc(e.dxf.center, e.dxf.radius, e.dxf.start_angle,
-                   e.dxf.end_angle, dxfattribs=attribs)
-    elif t == "CIRCLE":
-        sm.add_circle(e.dxf.center, e.dxf.radius, dxfattribs=attribs)
-    elif t == "LWPOLYLINE":
-        pts = [(p[0], p[1], p[2], p[3], p[4])
-               for p in e.get_points("xyseb")]
-        sm.add_lwpolyline(pts, format="xyseb", close=bool(e.closed),
-                          dxfattribs=attribs)
-    elif t == "POLYLINE":
-        pts = [(v.dxf.location.x, v.dxf.location.y, 0, 0,
-                v.dxf.get("bulge", 0.0)) for v in e.vertices]
-        if len(pts) >= 2:
-            sm.add_lwpolyline(pts, format="xyseb",
-                              close=bool(e.is_closed),
-                              dxfattribs=attribs)
-    elif t in ("SPLINE", "ELLIPSE"):
-        from ezdxf.path import make_path
-        pts = [(float(p.x), float(p.y))
-               for p in make_path(e).flattening(distance=0.25)]
-        if len(pts) >= 2:
-            sm.add_lwpolyline(pts, close=(pts[0] == pts[-1]),
-                              dxfattribs=attribs)
+    from shapely.geometry import Polygon as ShPoly, box as sh_box
+    poly = ShPoly(piece["path"])
+    if not poly.is_valid:
+        poly = poly.buffer(0)
+    cx, cy = piece["centroid"]
+    x0, y0, x1, y1 = piece["bbox"]
+    cand = [(cx, cy)]
+    n = 31
+    for i in range(n):
+        for j in range(n):
+            cand.append((x0 + (x1 - x0) * i / (n - 1),
+                         y0 + (y1 - y0) * j / (n - 1)))
+    cand.sort(key=lambda q: math.hypot(q[0] - cx, q[1] - cy))
+    label = piece["label"]
+    for height in (42.0, 36.0, 30.0, 24.0, 18.0, 14.0):
+        tw = len(label) * height * 0.85
+        for qx, qy in cand:
+            bb = (qx - tw / 2, qy - height / 2,
+                  qx + tw / 2, qy + height / 2)
+            if not poly.contains(sh_box(bb[0] - 3, bb[1] - 3,
+                                        bb[2] + 3, bb[3] + 3)):
+                continue
+            if any(_boxes_overlap(bb, ob) for ob in obstacles):
+                continue
+            return qx, qy, height, bb
+    raise PatternError(
+        f"TAG_PLACEMENT: no non-overlapping position inside piece "
+        f"{label} for its tag number; flagged, not overlapped.")
+
+
+def _define_missing_tables(doc):
+    """Define any referenced-but-undefined linetype/layer/style.
+
+    Phase 15 shop mode preserves Ahmed's original file exactly;
+    the Phase 14 AutoCAD refusal came from entities referencing
+    a linetype with no LTYPE entry, so missing definitions are
+    ADDED (entities/text untouched), never dropped.
+    Returns the list of definitions added.
+    """
+    added = []
+    lt_refs, layer_refs, style_refs = set(), set(), set()
+    containers = list(doc.layouts) + list(doc.blocks)
+    for cont in containers:
+        for e in cont:
+            if e.dxf.hasattr("linetype"):
+                lt_refs.add(e.dxf.linetype)
+            if e.dxf.hasattr("layer"):
+                layer_refs.add(e.dxf.layer)
+            if e.dxftype() in ("TEXT", "MTEXT", "ATTRIB", "ATTDEF"):
+                style_refs.add(e.dxf.get("style", "Standard"))
+    for layer in doc.layers:
+        lt_refs.add(layer.dxf.get("linetype", "Continuous"))
+    defined_lt = {lt.dxf.name for lt in doc.linetypes}
+    for name in sorted(lt_refs - defined_lt
+                       - {"ByLayer", "ByBlock"}):
+        upper = name.upper()
+        pattern = ([30.0, 15.0, -15.0]
+                   if ("HIDDEN" in upper or "DASH" in upper)
+                   else [0.0])
+        doc.linetypes.add(name, pattern=pattern,
+                          description="Defined by GAFY (was missing)")
+        added.append(f"linetype:{name}")
+    defined_layers = {l.dxf.name for l in doc.layers}
+    for name in sorted(layer_refs - defined_layers):
+        doc.layers.add(name)
+        added.append(f"layer:{name}")
+    defined_styles = {s.dxf.name for s in doc.styles}
+    for name in sorted(style_refs - defined_styles):
+        doc.styles.add(name)
+        added.append(f"style:{name}")
+    return added
 
 
 def export_pattern_shop_dxf(result, path, job=None):
-    """Original pattern geometry on GAFY layers + tag per piece."""
-    doc = result["doc"]
-    sdoc = ezdxf.new("R2013", setup=True)
-    sdoc.units = units.MM
-    sdoc.header["$INSUNITS"] = 4
-    for name, color in [("GAFY - Marble", 3), ("GAFY - Frame", 8),
-                        ("GAFY - Tag", 1), ("GAFY - Anno - Text", 7)]:
-        if name not in sdoc.layers:
-            sdoc.layers.add(name, color=color)
-    if "GAFY-HIDDEN" not in sdoc.linetypes:
-        sdoc.linetypes.add("GAFY-HIDDEN", pattern=[30.0, 15.0, -15.0],
-                           description="Hidden (GAFY)")
-    sm = sdoc.modelspace()
-    for e in doc.modelspace():
-        if e.dxftype() not in ("LINE", "ARC", "CIRCLE", "LWPOLYLINE",
-                               "POLYLINE", "SPLINE", "ELLIPSE"):
-            continue
-        _rebuild_entity(
-            sm, e,
-            "GAFY - Marble" if e.dxf.layer in result["pattern_layers"]
-            else "GAFY - Frame")
+    """Shop drawing = Ahmed's original file, ONLY tag numbers added.
+
+    Phase 15 (Ahmed, 2 Jan 2027): leave everything in the original
+    exactly as it is (all entities, text, layers, legend, title);
+    add only the plain tag number per piece — separate numbers,
+    NO circles — placed inside each piece with no text-on-text
+    overlap. Missing table definitions (linetype etc.) are added
+    so AutoCAD opens the file; nothing is dropped or renamed.
+    """
+    import os
+    src = result.get("source_path") or ""
+    if not src or not os.path.exists(src):
+        raise PatternError(
+            "SHOP_SOURCE_MISSING: preserve-original shop export "
+            "needs the source DXF path from extract_pattern().")
+    doc = ezdxf.readfile(src)
+    added_defs = _define_missing_tables(doc)
+    result["shop_defined_tables"] = added_defs
+    if "GAFY - Tag" not in doc.layers:
+        doc.layers.add("GAFY - Tag", color=1)
+    obstacles = _obstacle_bboxes(doc)
+    msp = doc.modelspace()
+    placements = []
     for p in result["pieces"]:
-        cx, cy = p["centroid"]
-        rad = min(46, max(26, min(p["w"], p["h"]) / 2))
-        sm.add_circle((cx, cy), radius=rad,
-                      dxfattribs={"layer": "GAFY - Tag"})
-        t = sm.add_text(p["label"], dxfattribs={
-            "layer": "GAFY - Tag", "height": rad * 0.72})
+        qx, qy, height, bb = _place_tag(p, obstacles)
+        t = msp.add_text(p["label"], dxfattribs={
+            "layer": "GAFY - Tag", "height": height})
         t.set_placement(
-            (cx, cy),
+            (qx, qy),
             align=ezdxf.enums.TextEntityAlignment.MIDDLE_CENTER)
-        sm.add_text(f"CODE {p['code'] or '-'}", dxfattribs={
-            "layer": "GAFY - Anno - Text", "height": 26}
-        ).set_placement((cx - 60, cy - 78))
-    for panel in result["panels"]:
-        x0, y0, x1, y1 = panel["bbox"]
-        t = sm.add_text(
-            f"{panel['name']}  {round(x1 - x0)} x {round(y1 - y0)}",
-            dxfattribs={"layer": "GAFY - Anno - Text", "height": 40})
-        t.set_placement(
-            ((x0 + x1) / 2, y0 - 110),
-            align=ezdxf.enums.TextEntityAlignment.MIDDLE_CENTER)
-    lx = result["panels"][0]["bbox"][0] - 1500
-    ly = result["panels"][0]["bbox"][3]
-    sm.add_text("TYPE OF MARBLES:", dxfattribs={
-        "layer": "GAFY - Anno - Text", "height": 42}
-    ).set_placement((lx, ly))
-    for i, k in enumerate(sorted(result["legend"])):
-        sm.add_text(f"{k} - {result['legend'][k]}", dxfattribs={
-            "layer": "GAFY - Anno - Text", "height": 34}
-        ).set_placement((lx, ly - 110 * (i + 1)))
-    th = result["thickness_mm"]
-    proj = job.v("project") if job else MISSING
-    client = job.v("client") if job else MISSING
-    sm.add_text(
-        f"PROJECT: {proj}   CLIENT: {client}   "
-        f"THICKNESS: {th:g} MM   EXACT CUT ZERO JOINT",
-        dxfattribs={"layer": "GAFY - Anno - Text", "height": 36}
-    ).set_placement((lx, result["panels"][0]["bbox"][1] - 260))
-    sm.add_text("GAFY AI ENGINE - SHOP DRAWING - WALL PATTERN WATERJET",
-                dxfattribs={"layer": "GAFY - Anno - Text", "height": 44}
-                ).set_placement(
-                    (lx, result["panels"][0]["bbox"][1] - 360))
-    # Strict gate (Phase 14): audit FIXES count as failures — an
-    # undefined linetype/style reference is exactly what made
-    # AutoCAD refuse the Phase 13 file while audit said 0 errors.
-    aud = sdoc.audit()
+        obstacles.append(bb)
+        placements.append({"tag": p["label"], "x": round(qx, 1),
+                           "y": round(qy, 1), "height": height})
+    result["shop_tag_placements"] = placements
+    # Strict gate (Phase 14): audit FIXES count as failures.
+    aud = doc.audit()
     if aud.errors or aud.fixes:
         raise PatternError(
             "SHOP_DXF_AUDIT: refusing to write shop drawing with "
             f"{len(aud.errors)} errors / {len(aud.fixes)} fixes: "
             + "; ".join(f.message for f in
                         (aud.errors + aud.fixes)[:5]))
-    sdoc.saveas(path)
+    doc.saveas(path)
     return len(result["pieces"])
 
 
@@ -758,7 +846,8 @@ def pattern_audit_dict(result):
             "perimeter_mm": round(p["perimeter"]),
             "detail_ref": p["detail_ref"], "is_rect": p["is_rect"],
             "arcs": p["arcs"],
-            "abb": [round(_min_area_rect(p["path"])[1]),
-                    round(_min_area_rect(p["path"])[2])],
+            "abb": [round(piece_abb(p)[1]), round(piece_abb(p)[2])],
+            "abb_angle_deg": round(piece_abb(p)[3], 2),
+            "bbox": [round(p["w"], 1), round(p["h"], 1)],
         } for p in result["pieces"]],
     }

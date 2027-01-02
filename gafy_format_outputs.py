@@ -297,7 +297,30 @@ def _min_area_rect(points):
                            (max(xs), max(ys)), (min(xs), max(ys))]
             corners = [(x * ca - y * sa, x * sa + y * ca) for x, y in corners_rot]
             best = (w * h, corners, w, h, ang)
-    _, corners, w, h, ang = best
+    _, _corners, w, h, ang = best
+    # Phase 15 canonical orientation (Ahmed): the ABB width axis is
+    # the side closer to horizontal (|angle| <= 45 deg), height axis
+    # closer to vertical. Without this, equal-area ties returned
+    # e.g. angle=90 with W/H swapped vs the panel orientation, so
+    # detail-sheet and cutting-list W/H disagreed with the drawing.
+    ang = ang % 180.0
+    if ang > 90.0:
+        ang -= 180.0
+    if ang > 45.0:
+        ang -= 90.0
+        w, h = h, w
+    elif ang <= -45.0:
+        ang += 90.0
+        w, h = h, w
+    rad = math.radians(ang)
+    ux, uy = math.cos(rad), math.sin(rad)
+    vx, vy = -math.sin(rad), math.cos(rad)
+    us = [x * ux + y * uy for x, y in pts]
+    vs = [x * vx + y * vy for x, y in pts]
+    w, h = max(us) - min(us), max(vs) - min(vs)
+    corners = [(u * ux + v * vx, u * uy + v * vy)
+               for u, v in ((min(us), min(vs)), (max(us), min(vs)),
+                            (max(us), max(vs)), (min(us), max(vs)))]
     return corners, w, h, ang
 
 
@@ -446,6 +469,15 @@ class DetailPiece:
     symbolic_dims: tuple = ()
     edge_dim_texts: tuple = ()
     family_tags: tuple = ()
+    # Phase 15 (Ahmed): overall dimensions aligned to the ABB
+    # rectangle axes (rotated dimension lines parallel to ABB
+    # sides), values = ABB width/height, matching the cutting
+    # list. abb_* may carry the exact ABB from the unsimplified
+    # piece path so sheet text == cutting-list W/H exactly.
+    abb_aligned: bool = False
+    abb_w_mm: float = 0
+    abb_h_mm: float = 0
+    abb_angle_deg: float = 0
 
 
 def export_detail_sheets_dxf(path: str, job: JobData, pieces: list,
@@ -533,20 +565,37 @@ def export_detail_sheets_dxf(path: str, job: JobData, pieces: list,
         # Phase 14 layout (Ahmed real-AutoCAD feedback): reserve
         # dimension margins INSIDE the inner border (x -4..192,
         # y -13.5..238) and below the title block (labels/attribs
-        # y >= 222). Plan box x 20..178, y 104..202; overall W dim
-        # below at y=96, overall H dim left at x=12 — nothing may
-        # cross the border or touch the title block.
-        scale = min(158.0 / w, 98.0 / h)
+        # y >= 222). Nothing may cross the border or touch the
+        # title block.
+        corners, abb_w, abb_h, abb_ang = _min_area_rect(pts)
+        if piece.abb_w_mm and piece.abb_h_mm:
+            abb_w, abb_h = float(piece.abb_w_mm), float(piece.abb_h_mm)
+            abb_ang = float(piece.abb_angle_deg)
         cx, cy = ox + 99, 153
-        def tx(p):
-            return (cx + (p[0] - (min(xs) + max(xs)) / 2) * scale,
-                    cy + (p[1] - (min(ys) + max(ys)) / 2) * scale)
+        if piece.abb_aligned:
+            # Phase 15 (Ahmed): plan oriented with its ABB; fit the
+            # rotated ABB extents with margin for the rotated
+            # overall dimensions parallel to the ABB sides.
+            rad = math.radians(abb_ang)
+            ext_w = abb_w * abs(math.cos(rad)) + abb_h * abs(math.sin(rad))
+            ext_h = abb_w * abs(math.sin(rad)) + abb_h * abs(math.cos(rad))
+            scale = min(140.0 / ext_w, 84.0 / ext_h)
+            acx = sum(p[0] for p in corners) / 4
+            acy = sum(p[1] for p in corners) / 4
+            def tx(p):
+                return (cx + (p[0] - acx) * scale,
+                        cy + (p[1] - acy) * scale)
+        else:
+            scale = min(158.0 / w, 98.0 / h)
+            def tx(p):
+                return (cx + (p[0] - (min(xs) + max(xs)) / 2) * scale,
+                        cy + (p[1] - (min(ys) + max(ys)) / 2) * scale)
         drawn = [tx(p) for p in pts]
         msp.add_lwpolyline(drawn, close=True,
                            dxfattribs={"layer": "GAFY - 0.40"})
         # Dashed ABB (minimum-waste rectangle), rotated.
-        corners, abb_w, abb_h, abb_ang = _min_area_rect(pts)
-        msp.add_lwpolyline([tx(p) for p in corners], close=True,
+        drawn_corners = [tx(p) for p in corners]
+        msp.add_lwpolyline(drawn_corners, close=True,
                            dxfattribs={"layer": "GAFY - Dim",
                                        "linetype": "DASHED"})
         dimstyle = {"dimtxt": 3.0, "dimasz": 2.0}
@@ -557,21 +606,50 @@ def export_detail_sheets_dxf(path: str, job: JobData, pieces: list,
                     and safe[1] <= min(y0, y1)
                     and max(y0, y1) <= safe[3])
 
-        # Overall dimensions (real mm values via override text).
-        d = msp.add_linear_dim(
-            base=(cx - w * scale / 2, 96),
-            p1=(cx - w * scale / 2, cy - h * scale / 2),
-            p2=(cx + w * scale / 2, cy - h * scale / 2),
-            angle=0, override=dimstyle, dxfattribs={"layer": "GAFY - Dim"})
-        d.set_text("W" if "W" in piece.symbolic_dims else f"{w:.0f}")
-        d.render()
-        d = msp.add_linear_dim(
-            base=(ox + 12, cy - h * scale / 2),
-            p1=(cx - w * scale / 2, cy - h * scale / 2),
-            p2=(cx - w * scale / 2, cy + h * scale / 2),
-            angle=90, override=dimstyle, dxfattribs={"layer": "GAFY - Dim"})
-        d.set_text("H" if "H" in piece.symbolic_dims else f"{h:.0f}")
-        d.render()
+        if piece.abb_aligned:
+            # Overall W/H dimensions ALIGNED to the ABB axes:
+            # dimension lines parallel to the ABB sides (rotated
+            # by abb_ang / abb_ang+90), offset outside the ABB,
+            # values = ABB width/height = cutting-list W/H.
+            rad = math.radians(abb_ang)
+            uax, uay = math.cos(rad), math.sin(rad)      # width axis
+            vax, vay = -math.sin(rad), math.cos(rad)     # height axis
+            off = 8.0
+            c0, c1, c2, c3 = drawn_corners
+            w_mid = ((c0[0] + c1[0]) / 2 - vax * off,
+                     (c0[1] + c1[1]) / 2 - vay * off)
+            d = msp.add_linear_dim(
+                base=w_mid, p1=c0, p2=c1, angle=abb_ang,
+                override=dimstyle, dxfattribs={"layer": "GAFY - Dim"})
+            d.set_text("W" if "W" in piece.symbolic_dims
+                       else f"{abb_w:.0f}")
+            d.render()
+            h_mid = ((c0[0] + c3[0]) / 2 - uax * off,
+                     (c0[1] + c3[1]) / 2 - uay * off)
+            d = msp.add_linear_dim(
+                base=h_mid, p1=c0, p2=c3, angle=abb_ang + 90,
+                override=dimstyle, dxfattribs={"layer": "GAFY - Dim"})
+            d.set_text("H" if "H" in piece.symbolic_dims
+                       else f"{abb_h:.0f}")
+            d.render()
+        else:
+            # Overall dimensions (real mm values via override text).
+            d = msp.add_linear_dim(
+                base=(cx - w * scale / 2, 96),
+                p1=(cx - w * scale / 2, cy - h * scale / 2),
+                p2=(cx + w * scale / 2, cy - h * scale / 2),
+                angle=0, override=dimstyle,
+                dxfattribs={"layer": "GAFY - Dim"})
+            d.set_text("W" if "W" in piece.symbolic_dims else f"{w:.0f}")
+            d.render()
+            d = msp.add_linear_dim(
+                base=(ox + 12, cy - h * scale / 2),
+                p1=(cx - w * scale / 2, cy - h * scale / 2),
+                p2=(cx - w * scale / 2, cy + h * scale / 2),
+                angle=90, override=dimstyle,
+                dxfattribs={"layer": "GAFY - Dim"})
+            d.set_text("H" if "H" in piece.symbolic_dims else f"{h:.0f}")
+            d.render()
         # Per-edge aligned dimensions: offset OUTWARD from the
         # piece centroid (signed distance; Phase 13 always offset
         # to one side), longest edges first, max 10, and only when
@@ -587,16 +665,50 @@ def export_detail_sheets_dxf(path: str, job: JobData, pieces: list,
                 continue
             if length < 20 and not override:
                 continue
-            if not override and (abs(length - w) < 1
-                                 or abs(length - h) < 1):
-                continue  # overall W/H dims already state this
-            bbox_side = (
-                (abs(p1[0] - p2[0]) < 1 and
-                 (abs(p1[0] - min(xs)) < 1
-                  or abs(p1[0] - max(xs)) < 1)) or
-                (abs(p1[1] - p2[1]) < 1 and
-                 (abs(p1[1] - min(ys)) < 1
-                  or abs(p1[1] - max(ys)) < 1)))
+            if piece.abb_aligned:
+                # Duplicate of an overall ABB dimension: edge
+                # parallel to an ABB axis with the ABB side length.
+                eang = math.degrees(math.atan2(p2[1] - p1[1],
+                                               p2[0] - p1[0])) % 180
+                dang = abs((eang - abb_ang) % 180)
+                dang = min(dang, 180 - dang)
+                if not override and ((dang < 2
+                                      and abs(length - abb_w) < 1)
+                                     or (abs(dang - 90) < 2
+                                         and abs(length - abb_h) < 1)):
+                    continue
+                # Edge lying on an ABB side: dimension inside so
+                # it never collides with the overall ABB dims.
+                rad = math.radians(abb_ang)
+                acx = sum(p[0] for p in corners) / 4
+                acy = sum(p[1] for p in corners) / 4
+                def _uv(p):
+                    return ((p[0] - acx) * math.cos(rad)
+                            + (p[1] - acy) * math.sin(rad),
+                            -(p[0] - acx) * math.sin(rad)
+                            + (p[1] - acy) * math.cos(rad))
+                u1, v1 = _uv(p1)
+                u2, v2 = _uv(p2)
+                tol_u = max(2.0, abb_w * 0.01)
+                tol_v = max(2.0, abb_h * 0.01)
+                bbox_side = (
+                    (abs(abs(u1) - abb_w / 2) < tol_u
+                     and abs(abs(u2) - abb_w / 2) < tol_u
+                     and abs(u1 - u2) < tol_u)
+                    or (abs(abs(v1) - abb_h / 2) < tol_v
+                        and abs(abs(v2) - abb_h / 2) < tol_v
+                        and abs(v1 - v2) < tol_v))
+            else:
+                if not override and (abs(length - w) < 1
+                                     or abs(length - h) < 1):
+                    continue  # overall W/H dims already state this
+                bbox_side = (
+                    (abs(p1[0] - p2[0]) < 1 and
+                     (abs(p1[0] - min(xs)) < 1
+                      or abs(p1[0] - max(xs)) < 1)) or
+                    (abs(p1[1] - p2[1]) < 1 and
+                     (abs(p1[1] - min(ys)) < 1
+                      or abs(p1[1] - max(ys)) < 1)))
             d1, d2 = tx(p1), tx(p2)
             if math.hypot(d2[0] - d1[0], d2[1] - d1[1]) < 14:
                 continue  # text would not fit the drawn edge
@@ -641,6 +753,7 @@ def export_detail_sheets_dxf(path: str, job: JobData, pieces: list,
         # the sheet). Dedupe equal radii; leader goes outward from
         # the boundary point, text clamped inside the safe zone.
         seen_radii = set()
+        radius_label_boxes = []
         for center, radius in piece.arcs:
             rkey = round(radius)
             if rkey in seen_radii or len(seen_radii) >= 4:
@@ -655,29 +768,47 @@ def export_detail_sheets_dxf(path: str, job: JobData, pieces: list,
             vx, vy = anchor[0] - cx, anchor[1] - cy
             vn = math.hypot(vx, vy) or 1.0
             vx, vy = vx / vn, vy / vn
-            elbow = (min(max(anchor[0] + vx * 10, safe[0] + 2),
-                         safe[2] - 16),
-                     min(max(anchor[1] + vy * 10, safe[1] + 4),
-                         safe[3] - 4))
+            rtext = f"R{radius:.0f}"
+            tw = len(rtext) * 2.34
+            # Phase 15: radius labels must not overlap each other
+            # (R10 had two labels on top of each other); try
+            # vertical offsets / side flips, first clear wins.
+            chosen = None
+            for dy in (0.0, 7.0, -7.0, 14.0, -14.0, 21.0, -21.0):
+                for side in (1, -1):
+                    ex = min(max(anchor[0] + vx * 10 * side,
+                                 safe[0] + 2), safe[2] - 16)
+                    ey = min(max(anchor[1] + vy * 10 + dy,
+                                 safe[1] + 4), safe[3] - 4)
+                    if vx * side >= 0:
+                        lx = min(ex + 1.5, safe[2] - tw)
+                        bb = (lx, ey - 1.8, lx + tw, ey + 1.8)
+                        align = ezdxf.enums.TextEntityAlignment.MIDDLE_LEFT
+                        place = (lx, ey)
+                    else:
+                        lx = max(ex - 1.5, safe[0] + tw)
+                        bb = (lx - tw, ey - 1.8, lx, ey + 1.8)
+                        align = ezdxf.enums.TextEntityAlignment.MIDDLE_RIGHT
+                        place = (lx, ey)
+                    if any(not (bb[2] + 1 <= ob[0]
+                                or ob[2] + 1 <= bb[0]
+                                or bb[3] + 1 <= ob[1]
+                                or ob[3] + 1 <= bb[1])
+                           for ob in radius_label_boxes):
+                        continue
+                    chosen = ((ex, ey), place, align, bb)
+                    break
+                if chosen:
+                    break
+            elbow, place, align, bb = chosen
+            radius_label_boxes.append(bb)
             msp.add_line(anchor, elbow,
                          dxfattribs={"layer": "GAFY - Dim"})
             msp.add_circle(anchor, radius=0.7,
                            dxfattribs={"layer": "GAFY - Dim"})
-            rtext = f"R{radius:.0f}"
             t = msp.add_text(rtext, dxfattribs={
                 "layer": "GAFY - Dim", "height": 3.0})
-            if vx >= 0:
-                tx_ = min(elbow[0] + 1.5,
-                          safe[2] - len(rtext) * 2.2)
-                t.set_placement(
-                    (tx_, elbow[1]),
-                    align=ezdxf.enums.TextEntityAlignment.MIDDLE_LEFT)
-            else:
-                tx_ = max(elbow[0] - 1.5,
-                          safe[0] + len(rtext) * 2.2)
-                t.set_placement(
-                    (tx_, elbow[1]),
-                    align=ezdxf.enums.TextEntityAlignment.MIDDLE_RIGHT)
+            t.set_placement(place, align=align)
         th_text = "T" if "T" in piece.symbolic_dims else (
             f"{piece.th_mm:g}" if piece.th_mm else MISSING)
         # --- Phase 7: section detail through thickness + thick
@@ -690,7 +821,9 @@ def export_detail_sheets_dxf(path: str, job: JobData, pieces: list,
         face = _norm_finish_face(piece.finish_face) or "front"
         section_drawn = False
         if piece.include_section:
-            sec_len_mm = h if face in ("top", "bottom") else w
+            sec_len_mm = (abb_h if face in ("top", "bottom")
+                          else abb_w) if piece.abb_aligned else (
+                h if face in ("top", "bottom") else w)
             sec_len = min(sec_len_mm * scale, 140.0)
             th_drawn = max((piece.th_mm or 20) * scale, 9.0)
             th_drawn = min(th_drawn, 16.0)
